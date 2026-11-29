@@ -8,6 +8,7 @@ import json
 import math
 import random
 import tempfile
+import time
 from pathlib import Path
 
 import torch
@@ -37,7 +38,7 @@ def parse_mix(value):
     return {name: weight / total for name, weight in mix.items()}
 
 
-def unpack_artifact(path):
+def unpack_artifact(path, *, relative_position_radius=None, value_skip=None):
     wrapper = 'globalThis.LGFSearchModel = '
     text = path.read_text(encoding='utf-8').strip()
     if not text.startswith(wrapper) or not text.endswith(';'):
@@ -46,9 +47,18 @@ def unpack_artifact(path):
     if artifact['schema'] != 'yddgraph-colbert-1' or artifact['modelDim'] != MODEL_DIM or artifact['ngramBuckets'] != NGRAM_BUCKETS:
         raise ValueError('The model must use the yddgraph encoder architecture.')
     tokenizer = Tokenizer(sorted(artifact['vocab'], key=artifact['vocab'].get))
-    model = Encoder(tokenizer.rows)
+    source = artifact['weights']
+    saved_radius = artifact.get('attention', {}).get('relativePositionRadius', 0)
+    if (type(saved_radius) is not int or not 0 <= saved_radius < POSITIONS or
+        bool(saved_radius) != ('relativePositionBias' in source)):
+        raise ValueError('Relative attention radius and weights do not match.')
+    enabled_skip = 'valueSkip' in source
+    radius = saved_radius if relative_position_radius is None else relative_position_radius
+    skip = enabled_skip if value_skip is None else value_skip
+    if not 0 <= radius < POSITIONS or (saved_radius and radius != saved_radius) or (enabled_skip and not skip):
+        raise ValueError('Cannot remove or resize trained attention parameters during initialization.')
+    model = Encoder(tokenizer.rows, radius, skip)
     with torch.no_grad():
-        source = artifact['weights']
         for name in 'embedding position ngram q k v o ff1 ff2 projection'.split():
             packed = source[name]
             tensor = torch.frombuffer(bytearray(base64.b64decode(packed['data'])), dtype=torch.int8)
@@ -60,6 +70,16 @@ def unpack_artifact(path):
             layer = getattr(model, name)
             layer.weight.copy_(torch.tensor(source[name + 'Weight']))
             layer.bias.copy_(torch.tensor(source[name + 'Bias']))
+        if saved_radius:
+            bias = torch.tensor(source['relativePositionBias'])
+            if bias.shape != (HEADS * (2 * saved_radius + 1),) or not bias.isfinite().all():
+                raise ValueError('Invalid relative attention weights.')
+            model.relative_position_bias.copy_(bias.reshape(HEADS, -1))
+        if enabled_skip:
+            skip_weights = torch.tensor(source['valueSkip'])
+            if skip_weights.shape != (HEADS,) or not skip_weights.isfinite().all():
+                raise ValueError('Invalid value skip weights.')
+            model.value_skip.copy_(skip_weights)
     return model, tokenizer, artifact
 
 
@@ -158,11 +178,23 @@ def multiplier(step, steps, warmup, schedule, floor):
     return floor + (1 - floor) * fraction
 
 
+def replace_checkpoint(pending, path):
+    for attempt in range(50):
+        try:
+            pending.replace(path)
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            # A Windows reader can briefly hold the previous snapshot open.
+            time.sleep(.05)
+
+
 def atomic_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_suffix(path.suffix + '.partial')
     pending.write_text(text, encoding='utf-8', newline='\n')
-    pending.replace(path)
+    replace_checkpoint(pending, path)
 
 
 def evaluate_gallery(model, tokenizer, galleries, baselines=None):
@@ -201,11 +233,17 @@ def package(model, tokenizer, training, metrics):
     for name in ('norm1', 'norm2'):
         weights[name + 'Weight'] = getattr(encoded, name).weight.detach().tolist()
         weights[name + 'Bias'] = getattr(encoded, name).bias.detach().tolist()
-    return encoded, {'schema': 'yddgraph-colbert-1', 'modelDim': MODEL_DIM, 'heads': HEADS, 'ffDim': FF_DIM,
-                     'tokenDim': TOKEN_DIM, 'maxPositions': POSITIONS, 'maxQueryTokens': QUERY_LIMIT,
-                     'maxDocumentTokens': DOC_LIMIT, 'ngramBuckets': NGRAM_BUCKETS, 'ngramScale': NGRAM_SCALE,
-                     'vocab': tokenizer.vocab, 'hashStart': tokenizer.hash_start, 'hashBuckets': HASH_BUCKETS,
-                     'stopwords': sorted(STOPWORDS), 'training': training, 'metrics': metrics, 'weights': weights}
+    artifact = {'schema': 'yddgraph-colbert-1', 'modelDim': MODEL_DIM, 'heads': HEADS, 'ffDim': FF_DIM,
+                'tokenDim': TOKEN_DIM, 'maxPositions': POSITIONS, 'maxQueryTokens': QUERY_LIMIT,
+                'maxDocumentTokens': DOC_LIMIT, 'ngramBuckets': NGRAM_BUCKETS, 'ngramScale': NGRAM_SCALE,
+                'vocab': tokenizer.vocab, 'hashStart': tokenizer.hash_start, 'hashBuckets': HASH_BUCKETS,
+                'stopwords': sorted(STOPWORDS), 'training': training, 'metrics': metrics, 'weights': weights}
+    if encoded.relative_position_bias is not None:
+        artifact['attention'] = {'relativePositionRadius': encoded.relative_position_radius}
+        weights['relativePositionBias'] = encoded.relative_position_bias.detach().flatten().tolist()
+    if encoded.value_skip is not None:
+        weights['valueSkip'] = encoded.value_skip.detach().tolist()
+    return encoded, artifact
 
 
 def read_args():

@@ -94,8 +94,18 @@
       if (!Array.isArray(values) || values.length !== length || !values.every(Number.isFinite)) {
         throw new Error(`Invalid model tensor ${name}.`);
       }
-      return Float32Array.from(values);
+      const packed = Float32Array.from(values);
+      if (!packed.every(Number.isFinite)) throw new Error(`Invalid model tensor ${name}.`);
+      return packed;
     };
+    const attention = artifact.attention;
+    if (attention != null && (typeof attention !== 'object' || Array.isArray(attention))) {
+      throw new Error('Invalid model attention configuration.');
+    }
+    const relativeRadius = boundedInteger(attention?.relativePositionRadius ?? 0, 'relative position radius', 0, positions - 1);
+    if (!relativeRadius && source.relativePositionBias != null) throw new Error('Relative position bias requires a positive radius.');
+    const relativePositionBias = relativeRadius ? vector('relativePositionBias', heads * (2 * relativeRadius + 1)) : null;
+    const valueSkip = source.valueSkip == null ? null : vector('valueSkip', heads);
     const vocab = new Map();
     for (const [token, id] of Object.entries(artifact.vocab || {})) {
       if (Number.isInteger(id) && id > 0 && id < hashStart) vocab.set(token, id);
@@ -104,7 +114,7 @@
     const ngramScale = Number.isFinite(artifact.ngramScale) ? artifact.ngramScale : 0;
     return {
       d, heads, ff, tokenDim, positions, queryLimit, documentLimit, hashStart, hashBuckets, vocab,
-      stops: new Set(artifact.stopwords || []), ngramBuckets, ngramScale,
+      stops: new Set(artifact.stopwords || []), ngramBuckets, ngramScale, relativeRadius,
       weights: {
         embedding: matrix('embedding', hashStart + hashBuckets, d), position: matrix('position', positions, d),
         q: matrix('q', d, d), k: matrix('k', d, d), v: matrix('v', d, d), o: matrix('o', d, d),
@@ -114,9 +124,11 @@
         ff1Bias: vector('ff1Bias', ff), ff2Bias: vector('ff2Bias', d), projectionBias: vector('projectionBias', tokenDim),
         norm1Weight: vector('norm1Weight', d), norm1Bias: vector('norm1Bias', d),
         norm2Weight: vector('norm2Weight', d), norm2Bias: vector('norm2Bias', d),
+        relativePositionBias, valueSkip,
       },
       info: Object.freeze({ schema: artifact.schema, tokenDim, queryLimit, documentLimit, vocabulary: vocab.size,
-        ngramBuckets, training: artifact.training, metrics: artifact.metrics }),
+        ngramBuckets, attention: Object.freeze({ relativePositionRadius: relativeRadius, valueSkip: Boolean(valueSkip) }),
+        training: artifact.training, metrics: artifact.metrics }),
     };
   }
 
@@ -172,19 +184,23 @@
     }
   }
 
-  function attend(q, k, v, target, logits, count, width, heads) {
+  function attend(q, k, v, target, logits, count, model) {
+    const { d: width, heads, relativeRadius: radius, weights: { relativePositionBias, valueSkip } } = model;
     const headWidth = width / heads;
     const scale = 1 / Math.sqrt(headWidth);
     for (let i = 0; i < count; i++) {
       for (let head = 0; head < heads; head++) {
         const channel = head * headWidth;
         const input = i * width + channel;
+        const relativeBase = head * (2 * radius + 1) + radius;
+        const skip = valueSkip?.[head] || 0;
         let largest = -Infinity;
         for (let j = 0; j < count; j++) {
           const other = j * width + channel;
           let score = 0;
           for (let d = 0; d < headWidth; d++) score += q[input + d] * k[other + d];
-          const scaled = score * scale;
+          let scaled = score * scale;
+          if (relativePositionBias) scaled += relativePositionBias[relativeBase + Math.max(-radius, Math.min(radius, j - i))];
           logits[j] = scaled;
           if (scaled > largest) largest = scaled;
         }
@@ -196,7 +212,8 @@
         for (let d = 0; d < headWidth; d++) {
           let sum = 0;
           for (let j = 0; j < count; j++) sum += logits[j] * v[j * width + channel + d];
-          target[input + d] = sum / total;
+          const mixed = sum / total;
+          target[input + d] = skip ? mixed + skip * v[input + d] : mixed;
         }
       }
     }
@@ -220,7 +237,7 @@
   }
 
   function makeEncoder(model) {
-    const { weights: w, positions, d, ff, heads, tokenDim, ngramScale } = model;
+    const { weights: w, positions, d, ff, tokenDim, ngramScale } = model;
     const buffer = () => new Float32Array(positions * d);
     const x = buffer(), q = buffer(), k = buffer(), v = buffer(), attended = buffer(), projected = buffer(), middle = buffer();
     const logits = new Float64Array(positions);
@@ -246,7 +263,7 @@
       affine(x, q, count, w.q, w.qBias, d, d);
       affine(x, k, count, w.k, w.kBias, d, d);
       affine(x, v, count, w.v, w.vBias, d, d);
-      attend(q, k, v, attended, logits, count, d, heads);
+      attend(q, k, v, attended, logits, count, model);
       affine(attended, projected, count, w.o, w.oBias, d, d);
       residualNorm(x, projected, middle, count, d, w.norm1Weight, w.norm1Bias);
       affine(middle, expanded, count, w.ff1, w.ff1Bias, d, ff);
@@ -315,12 +332,12 @@
 
   const TENSORS = ['embedding', 'position', 'ngram', 'q', 'k', 'v', 'o', 'ff1', 'ff2', 'projection',
     'qBias', 'kBias', 'vBias', 'oBias', 'ff1Bias', 'ff2Bias', 'projectionBias',
-    'norm1Weight', 'norm1Bias', 'norm2Weight', 'norm2Bias'];
+    'norm1Weight', 'norm1Bias', 'norm2Weight', 'norm2Bias', 'relativePositionBias', 'valueSkip'];
   const GPU_ENCODER = `
     ${TENSORS.map((name, i) => `const ${name.toUpperCase()} = ${i}u;`).join('\n')}
     struct Shapes {
       count: u32, width: u32, heads: u32, hidden: u32,
-      dimensions: u32, ngramScale: f32, spareA: u32, spareB: u32,
+      dimensions: u32, ngramScale: f32, relativeRadius: u32, valueSkip: u32,
     }
     @group(0) @binding(0) var<storage, read> weights: array<f32>;
     @group(0) @binding(1) var<storage, read> tokenInputs: array<vec4<u32>>;
@@ -405,11 +422,18 @@
       let headWidth = shape.width / shape.heads;
       let channel = group.y * headWidth;
       let queryBase = block(1u) + token * shape.width + channel;
+      let radius = i32(shape.relativeRadius);
+      let relativeBase = group.y * (2u * shape.relativeRadius + 1u);
       for (var i = lane; i < span.y; i += 64u) {
         let keyBase = block(2u) + (span.x + i) * shape.width + channel;
         var score = 0.0;
         for (var j = 0u; j < headWidth; j += 1u) { score += scratch[queryBase + j] * scratch[keyBase + j]; }
-        staging[i] = score * inverseSqrt(f32(headWidth));
+        score *= inverseSqrt(f32(headWidth));
+        if (radius > 0) {
+          let offset = u32(clamp(i32(i) - i32(token - span.x), -radius, radius) + radius);
+          score += weights[offsets[RELATIVEPOSITIONBIAS] + relativeBase + offset];
+        }
+        staging[i] = score;
       }
       workgroupBarrier();
       if (lane == 0u) {
@@ -423,13 +447,18 @@
         divisor = total;
       }
       workgroupBarrier();
+      var skip = 0.0;
+      if (shape.valueSkip != 0u) { skip = weights[offsets[VALUESKIP] + group.y]; }
       for (var j = lane; j < headWidth; j += 64u) {
         var sum = 0.0;
         for (var i = 0u; i < span.y; i += 1u) {
           let valueBase = block(3u) + (span.x + i) * shape.width + channel;
           sum += staging[i] * scratch[valueBase + j];
         }
-        scratch[block(4u) + token * shape.width + channel + j] = sum / divisor;
+        let row = token * shape.width + channel + j;
+        var mixed = sum / divisor;
+        if (skip != 0.0) { mixed += skip * scratch[block(3u) + row]; }
+        scratch[block(4u) + row] = mixed;
       }
     }
 
@@ -561,7 +590,7 @@
           tokens[index + 3] = i;
         }
       }
-      const config = Uint32Array.of(count, d, heads, ff, dim, 0, 0, 0);
+      const config = Uint32Array.of(count, d, heads, ff, dim, 0, model.relativeRadius, model.weights.valueSkip ? 1 : 0);
       new Float32Array(config.buffer)[5] = ngramScale;
       const transient = [];
       const retain = buffer => { transient.push(buffer); return buffer; };

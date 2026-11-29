@@ -171,6 +171,8 @@ def glove_vectors(cache, terms_from_training):
 
 
 class Tokenizer:
+    hash_token = staticmethod(hash_word)
+
     def __init__(self, ordered):
         self.vocab = {word: index + 1 for index, word in enumerate(ordered)}
         self.hash_start = len(self.vocab) + 1
@@ -183,14 +185,17 @@ class Tokenizer:
         for text, length in zip(batch, lengths):
             words = text[:length]
             padding = [0] * (width - length)
-            ids.append([self.vocab.get(word, self.hash_start + hash_word(word) % HASH_BUCKETS) for word in words] + padding)
-            bigrams.append(([0] + [1 + hash_word(' '.join(words[i-1:i+1])) % NGRAM_BUCKETS for i in range(1, length)])[:length] + padding)
-            trigrams.append(([0, 0] + [1 + hash_word(' '.join(words[i-2:i+1])) % NGRAM_BUCKETS for i in range(2, length)])[:length] + padding)
+            ids.append([self.vocab[word] if word in self.vocab else self.hash_start + self.hash_token(word) % HASH_BUCKETS
+                        for word in words] + padding)
+            bigrams.append(([0] + [1 + self.hash_token(' '.join(words[i-1:i+1])) % NGRAM_BUCKETS
+                                   for i in range(1, length)])[:length] + padding)
+            trigrams.append(([0, 0] + [1 + self.hash_token(' '.join(words[i-2:i+1])) % NGRAM_BUCKETS
+                                       for i in range(2, length)])[:length] + padding)
         return torch.tensor(ids), torch.tensor(bigrams), torch.tensor(trigrams)
 
 
 class Encoder(nn.Module):
-    def __init__(self, rows):
+    def __init__(self, rows, relative_position_radius=0, value_skip=False):
         super().__init__()
         self.embedding = nn.Embedding(rows, MODEL_DIM, padding_idx=0)
         self.position = nn.Embedding(POSITIONS, MODEL_DIM)
@@ -204,6 +209,15 @@ class Encoder(nn.Module):
         self.projection = nn.Linear(MODEL_DIM, TOKEN_DIM)
         self.norm1 = nn.LayerNorm(MODEL_DIM, eps=1e-5)
         self.norm2 = nn.LayerNorm(MODEL_DIM, eps=1e-5)
+        self.relative_position_radius = relative_position_radius
+        self.relative_position_bias = None
+        if relative_position_radius:
+            radius = relative_position_radius
+            positions = torch.arange(POSITIONS)
+            offsets = (positions[None, :] - positions[:, None]).clamp(-radius, radius) + radius
+            self.register_buffer('relative_position_offsets', offsets, persistent=False)
+            self.relative_position_bias = nn.Parameter(torch.zeros(HEADS, 2 * radius + 1))
+        self.value_skip = nn.Parameter(torch.zeros(HEADS)) if value_skip else None
         with torch.no_grad():
             for embedding, scale in [(self.embedding, .20), (self.position, .006), (self.ngram, .018)]:
                 embedding.weight.normal_(0, scale)
@@ -220,7 +234,14 @@ class Encoder(nn.Module):
         def heads(project):
             return project(x).reshape(batch, length, HEADS, MODEL_DIM // HEADS).transpose(1, 2)
 
-        attention = F.scaled_dot_product_attention(heads(self.q), heads(self.k), heads(self.v), attn_mask=keep[:, None, None, :])
+        values = heads(self.v)
+        mask = keep[:, None, None, :]
+        if self.relative_position_bias is not None:
+            bias = self.relative_position_bias[:, self.relative_position_offsets[:length, :length]]
+            mask = bias[None].masked_fill(~mask, float('-inf'))
+        attention = F.scaled_dot_product_attention(heads(self.q), heads(self.k), values, attn_mask=mask)
+        if self.value_skip is not None:
+            attention = attention + values * self.value_skip[None, :, None, None]
         h = self.norm1(x + self.o(attention.transpose(1, 2).reshape(batch, length, MODEL_DIM)))
         z = self.norm2(h + self.ff2(self.ff1(h).relu()))
         return F.normalize(self.projection(z), p=2, dim=-1, eps=1e-12), keep

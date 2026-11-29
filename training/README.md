@@ -2,6 +2,84 @@
 
 The browser search model uses a 48-dimensional token embedding, a single four-head self-attention block, and a 32-dimensional normalized embedding for each output token. It adds learned hashed bigram and trigram vectors to the input sequence. Retrieval ranks document tokens using cosine similarity and averages the strongest document-token match for each query token. Training directly optimizes these scores with in-batch contrastive negatives.
 
+## Full-corpus training with game data
+
+`train_epochs.py` starts from the v5 browser weights and builds a deterministically shuffled schedule for each epoch. All 285,043 base pairs appear at least once in each epoch. The 8,864 fantasy and game-documentation pairs appear three times each with `--domain-repeat 3`, bringing the total to 302,771 positive draws per epoch. The three-epoch plan uses 908,313 positive draws over 28,386 optimizer steps at a batch size of up to 32. Filtered hard negatives add to those positive draws.
+
+The script promotes 1,536 frequent terms from the game sources to dedicated vocabulary rows. Each new row starts as an exact copy of the term's previous hash-bucket vector. The lookup for existing words and the remaining hash buckets also preserves their initial vectors. Training can then learn separate vectors for the newly promoted terms.
+
+| Run | Attention | Model LR | Embedding LR | Parameters |
+| --- | --- | ---: | ---: | ---: |
+| `long-low-lr` | Baseline | 0.00011 | 0.000032 | 932,960 |
+| `long-high-lr` | Baseline | 0.00022 | 0.000060 | 932,960 |
+| `long-relative` | Relative position bias | 0.00011 | 0.000032 | 933,092 |
+| `long-relative-skip` | Relative position bias and value skip | 0.00011 | 0.000032 | 933,096 |
+
+The optional relative position bias learns a per-head adjustment to attention logits at signed offsets clipped to 16 tokens. The value skip learns one per-head scale for adding each token's own value to the attention output. Both additions start at zero. All four runs use the same source pools and shuffle seed, a 6% warmup followed by cosine decay to 10% of the peak rate, AdamW weight decay of 0.005, and token alignment weight of 0.55. [Relative position representations](https://aclanthology.org/N18-2074/) · [Scalar relative bias in T5](https://www.jmlr.org/papers/v21/20-074.html)
+
+### v6 checkpoint
+
+All four runs completed three full epochs. The released `long-relative` checkpoint is from step 28,386 and uses 933,092 parameters. It was selected on development scores with a 70% weight on a separate local graph and 30% on the public development aggregate. The local graph was held out of training. The reserved evaluations below were run after selection.
+
+| Public held-out evaluation | v5 | v6 |
+| --- | ---: | ---: |
+| Weighted public MRR | 0.6071 | 0.6308 |
+| D&D SRD MRR | 0.5669 | 0.6116 |
+| Luanti MRR | 0.5729 | 0.6123 |
+| Godot MRR | 0.6586 | 0.6857 |
+| Everyday notes nDCG@10 | 0.7820 | 0.8111 |
+| SciFact nDCG@10 | 0.7740 | 0.7908 |
+
+### Run training
+
+Use Python 3.12, PyTorch 2.9.1 with CPU support, NumPy, PyArrow, and PyMuPDF 1.25.1. Run from the project root. This command extracts the v5 weights from Git and reproduces the low-rate baseline configuration.
+
+```powershell
+$run = Join-Path $env:TEMP 'yddgraph-full-epochs'
+New-Item -ItemType Directory -Path $run -Force | Out-Null
+$initial = Join-Path $run 'v5.js'
+python -c "from pathlib import Path; import subprocess, sys; Path(sys.argv[1]).write_bytes(subprocess.check_output(['git', 'show', 'dcee610ec6b177e25c255adcfcaf372f3c4facfb:search-model.js']))" $initial
+python -B -u training/train_epochs.py --incumbent $initial --run-directory $run --name long-low-lr --architecture baseline --epochs 3 --lr 0.00011 --embedding-lr 0.000032 --domain-repeat 3 --threads 3 --eval-limit 96 --report-every 300
+```
+
+Loss reports update `<name>.metrics.json` every 300 steps and at validation checkpoints. The default validation schedule writes an int8 browser artifact and training state halfway through and at the end of each epoch. The best eligible checkpoint is selected after at least one full epoch. Selection uses 70% weighted general development MRR and 30% mean game-source development MRR. Repeat the same training command with `--resume` to restore the last saved training state.
+
+### Evaluate fixed checkpoints
+
+Read `bestStep` from the development log after training and evaluate that artifact and the v5 starting point on the same fixed galleries. The `--test` mode evaluates a saved artifact with no optimizer steps.
+
+```powershell
+$report = Get-Content -Raw -LiteralPath (Join-Path $run 'long-low-lr.metrics.json') | ConvertFrom-Json
+if (-not $report.bestStep) { throw 'Wait for a development checkpoint after the first full epoch.' }
+$selected = Join-Path $run "long-low-lr-step-$($report.bestStep).js"
+python -B training/train_epochs.py --evaluate-artifact $initial --test --eval-limit 96 --scores (Join-Path $run 'v5-test.json')
+python -B training/train_epochs.py --evaluate-artifact $selected --test --eval-limit 96 --scores (Join-Path $run 'candidate-test.json')
+```
+
+### Refresh the benchmark figure
+
+With Matplotlib installed, rerun the plot command as new checkpoints arrive. Repeat `--history-dir` for other directories of earlier `*.metrics.json` histories. If browser timing JSON files are available, add `--timings` once per snapshot in chronological order. The same output PNG updates with any newly available curves or measurements.
+
+```powershell
+$screening = Join-Path $env:TEMP 'yddgraph-screening'
+$older = Join-Path $env:TEMP 'yddgraph-earlier-training'
+python -B training/plot_search_benchmarks.py --history-dir $older --history-dir $screening --training-directory $run --output (Join-Path $run 'search-benchmarks.png')
+```
+
+### Public fantasy and game sources
+
+| Source | Training pairs | Development pairs | Test pairs | Split unit |
+| --- | ---: | ---: | ---: | --- |
+| System Reference Document 5.2.1 | 1,519 | 52 | 38 | Bookmarked rules section or game item |
+| Luanti Documentation | 1,782 | 47 | 69 | Documentation page |
+| Godot Engine 4.5 Documentation | 5,563 | 222 | 276 | Tutorial page |
+
+Queries use the publisher's headings and local descriptions. Every source item stays in one split, and the loaders check for matching normalized passages when assigning pairs. Dataset archives and extracted sections are cached under the system temporary directory. The loader pins the source versions and verifies their SHA-256 digests. Only public documents and original topic examples are used for fitting.
+
+- This work includes material from the System Reference Document 5.2.1 (“SRD 5.2.1”) by Wizards of the Coast LLC, available at https://www.dndbeyond.com/srd. The rules document is available under Creative Commons Attribution 4.0 International. [Publisher download](https://www.dndbeyond.com/srd) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/legalcode)
+- Luanti's player and creator guidance comes from the Minetest and Luanti authors and contributors. It covers voxel worlds, inventory, map generation, mobs, and modding. [Documentation](https://docs.luanti.org/) · [Pinned content license](https://github.com/luanti-org/docs.luanti.org/blob/db0305a529a93d0e1b5cbbc4626b44090257ffec/license) · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)
+- Godot's tutorials and getting-started pages are by Juan Linietsky, Ariel Manzur, and the Godot Engine community. They cover game systems such as scenes, input, physics, navigation, and UI. [Godot 4.5 documentation](https://docs.godotengine.org/en/4.5/) · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
+
 ## Expanded corpus and tuning
 
 Use Python 3.12, PyTorch 2.9.1 with CPU support, NumPy, and PyArrow. A candidate path and a separate metrics file let trials run alongside the browser. Run from the project root.
@@ -22,7 +100,7 @@ Evaluate a fixed candidate on the reserved benchmark after development selection
 python -B training/train_tuned.py --evaluate-artifact $candidate --test --metrics (Join-Path $env:TEMP 'yddgraph-candidate-test.json')
 ```
 
-### Shipped checkpoint
+### v5 checkpoint
 
 Six 500-step trials screened learning rates, weight decay, token alignment, and source weights from GloVe initialization. Two longer trials then fine-tuned the previous model. The selected 1,600-step checkpoint reached a weighted development MRR of 0.5820, compared with 0.5778 for the previous release. It used 38,400 positive draws, including 31,186 distinct pairs, from the pool of 276,179 available pairs. The encoder still has 859,232 parameters and ships with int8 weight matrices.
 
