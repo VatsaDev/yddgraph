@@ -42,11 +42,39 @@
     return { nodes, children, parent, roots, order, depth };
   }
 
+  function inferRootEdges(graph, selected) {
+    const { nodes, parent, children } = hierarchy(graph);
+    const outgoing = new Map();
+    for (const edge of graph.edges) {
+      if (edge.kind === 'tree' || (edge.locked ?? edge.source?.locked) ||
+          !nodes.has(edge.from) || !nodes.has(edge.to) ||
+          (selected && (!selected.has(edge.from) || !selected.has(edge.to)))) continue;
+      if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
+      outgoing.get(edge.from).push(edge);
+    }
+    const inferred = new Set();
+    const queue = graph.nodes.filter(node => node.kind === 'root' && !parent.has(node.id) &&
+      !children.has(node.id) && (!selected || selected.has(node.id))).map(node => node.id);
+    for (let index = 0; index < queue.length; index++) {
+      for (const edge of outgoing.get(queue[index]) || []) {
+        if (parent.has(edge.to) || children.has(edge.to) || nodes.get(edge.to).kind === 'root') continue;
+        inferred.add(edge.id);
+        parent.set(edge.to, edge.from);
+        queue.push(edge.to);
+      }
+    }
+    return inferred;
+  }
+
   function branchPositions(graph, startX, startY) {
     const tree = hierarchy(graph);
-    const rowGap = graph.settings?.nodeGap ?? 44;
-    const columnGap = graph.settings?.levelGap ?? 96;
+    const rowGap = Math.max(12, graph.settings?.nodeGap ?? 44);
+    const columnGap = Math.max(24, graph.settings?.levelGap ?? 96);
+    // Upper levels separate whole subtrees and need wider routing corridors.
+    const spread = level => 1 + 4 / ((level + 1) ** 2);
+    const siblingGap = level => rowGap * spread(level);
     const sizes = new Map();
+    const childSpans = new Map();
     const widths = [];
     const columns = [startX];
     const positions = new Map();
@@ -55,29 +83,30 @@
       const node = tree.nodes.get(id);
       const level = tree.depth.get(id);
       const children = tree.children.get(id) || [];
-      const childHeight = children.reduce((sum, child) => sum + sizes.get(child), 0) + rowGap * Math.max(0, children.length - 1);
+      const childHeight = children.reduce((sum, child) => sum + sizes.get(child), 0) + siblingGap(level) * Math.max(0, children.length - 1);
+      childSpans.set(id, childHeight);
       sizes.set(id, Math.max(node.h, childHeight));
       widths[level] = Math.max(widths[level] || 0, node.w);
     }
-    for (let level = 1; level < widths.length; level++) columns[level] = columns[level - 1] + widths[level - 1] + columnGap;
+    for (let level = 1; level < widths.length; level++) columns[level] = columns[level - 1] + widths[level - 1] + columnGap * spread(level - 1);
 
     let top = startY;
     const stack = [];
     for (const id of tree.roots) {
       stack.push([id, top]);
-      top += sizes.get(id) + rowGap * 2;
+      top += sizes.get(id) + siblingGap(0);
     }
     while (stack.length) {
       const [id, y] = stack.pop();
       const node = tree.nodes.get(id);
       const extent = sizes.get(id);
-      positions.set(id, { x: columns[tree.depth.get(id)], y: y + (extent - node.h) / 2 });
+      const level = tree.depth.get(id);
+      positions.set(id, { x: columns[level], y: y + (extent - node.h) / 2 });
       const children = tree.children.get(id) || [];
-      const childHeight = children.reduce((sum, child) => sum + sizes.get(child), 0) + rowGap * Math.max(0, children.length - 1);
-      let childY = y + (extent - childHeight) / 2;
+      let childY = y + (extent - childSpans.get(id)) / 2;
       for (const child of children) {
         stack.push([child, childY]);
-        childY += sizes.get(child) + rowGap;
+        childY += sizes.get(child) + siblingGap(level);
       }
     }
     return positions;
@@ -101,8 +130,8 @@
   const translate = (rect, x, y) => ({ ...rect, x: rect.x + x, right: rect.right + x, y: rect.y + y, bottom: rect.bottom + y });
 
   function spacing(graph) {
-    const y = Math.max(0, graph.settings?.nodeGap ?? 44);
-    return { x: Math.min(y, Math.max(0, graph.settings?.levelGap ?? 96)), y };
+    const y = Math.max(8, graph.settings?.nodeGap ?? 44);
+    return { x: Math.min(y, Math.max(8, graph.settings?.levelGap ?? 96)), y };
   }
 
   function spatialIndex() {
@@ -344,5 +373,5 @@
     return deltas;
   }
 
-  window.LGFLayout = { hierarchy, branchPositions, planInsertion, repairSpacing, formatNodes };
+  window.LGFLayout = { hierarchy, inferRootEdges, branchPositions, planInsertion, repairSpacing, formatNodes };
 })();

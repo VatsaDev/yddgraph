@@ -120,6 +120,14 @@
     });
   }
 
+  function roundedCorner(before, corner, after, amount) {
+    const incoming = Math.hypot(before.x - corner.x, before.y - corner.y);
+    const outgoing = Math.hypot(after.x - corner.x, after.y - corner.y);
+    const radius = Math.min(incoming, outgoing) * amount;
+    return [mix(corner, before, incoming ? radius / incoming : 0), corner,
+      mix(corner, after, outgoing ? radius / outgoing : 0)];
+  }
+
   function routeHits(tree, edge, points, curve, visit, rounded = true) {
     const query = (piece) => {
       const area = bounds(piece);
@@ -132,12 +140,12 @@
     };
     if (curve && points.length === 4) return query(points);
     let head = points[0];
-    if (rounded && edge.style?.roundness && !edge.source?.elbowed) {
+    const corner = typeof rounded === "number" ? rounded : rounded && edge.style?.roundness && !edge.source?.elbowed ? .14 : 0;
+    if (corner) {
       for (let i = 1; i < points.length - 1; i++) {
-        const before = mix(points[i], points[i - 1], .14);
-        const after = mix(points[i], points[i + 1], .14);
-        if (query([head, before]) || query([before, points[i], after])) return true;
-        head = after;
+        const smooth = roundedCorner(points[i - 1], points[i], points[i + 1], corner);
+        if (query([head, smooth[0]]) || query(smooth)) return true;
+        head = smooth[2];
       }
       return query([head, points.at(-1)]);
     }
@@ -202,7 +210,7 @@
         }
         const key = entry.node.id + "\u0000" + side;
         if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push({ edge, entry, side, role, target, targetBounds: other?.bounds, explicit });
+        groups.get(key).push({ edge, entry, side, role, target, explicit });
       }
     }
     for (const attachments of groups.values()) {
@@ -215,18 +223,12 @@
         String(a.edge.id).localeCompare(String(b.edge.id)));
       const rect = entry.bounds;
       const span = horizontal(side) ? rect.bottom - rect.top : rect.right - rect.left;
-      const separation = Math.min(15, Math.max(0, span - 10) / Math.max(1, group.length - 1));
-      const opposite = { left: "right", right: "left", top: "bottom", bottom: "top" };
-      const forward = side === "right" || side === "bottom" ? 1 : -1;
-      const outgoing = group.filter(({ role, explicit, targetBounds }) => role === "start" && !explicit && targetBounds);
-      const fanGap = outgoing.reduce((gap, { targetBounds }) => Math.min(gap, (targetBounds[opposite[side]] - rect[side]) * forward), Infinity);
-      const fanDistance = outgoing.length > 1 && fanGap > 26 ? Math.min(140, fanGap * .73) : 0;
+      const separation = Math.min(16, (span - Math.min(12, span * .18)) / Math.max(1, group.length - 1));
       group.forEach(({ edge, role, explicit }, rank) => {
         const offset = rank - (group.length - 1) / 2;
         const point = borderPoint(rect, side, .5 + offset * separation / Math.max(1, span));
         const laneOffset = rank * Math.min(2.7, 24 / Math.max(1, group.length - 1));
         const port = { ...point, horizontal: horizontal(side), side, laneOffset,
-          fanDistance: role === "start" && !explicit ? fanDistance : 0,
           lead: outward(point, side, 9 + Math.min(24, Math.abs(offset) * 3)) };
         if (!ports.has(edge.id)) ports.set(edge.id, {});
         const assigned = ports.get(edge.id);
@@ -387,7 +389,10 @@
       const fallback = () => ({ points, curve, clips: avoidanceClips(edge, points, curve) });
 
       function result(start, end, path) {
-        return { points: simplify([start.point, ...path, end.point]), curve: false, rounded: false };
+        const points = simplify([start.point, ...path, end.point]);
+        const rounded = points.length > 2 && [.46, .24, .12, .05]
+          .find((corner) => !routeHits(tree, edge, points, false, () => true, corner));
+        return { points, curve: false, rounded: rounded || 0 };
       }
 
       function shortcut(start, end) {
@@ -461,5 +466,5 @@
     return { ports: (edge) => ports.get(edge.id) || {}, route, avoidanceClips };
   }
 
-  window.LGFRoutes = { create };
+  window.LGFRoutes = { create, roundedCorner };
 }());

@@ -7,7 +7,7 @@
   const layout = window.LGFLayout;
   const attachments = window.LGFAttachments;
   const defaults = { nodeGap: 39, levelGap: 84, gridSize: 16, snap: true, autoSpace: true };
-  const palette = ['#a78bfa', '#59cec8', '#f5b76b', '#a6a2fb', '#72bae9', '#ef8ab6'];
+  const palette = ['#585858', '#747474', '#8b8b8b', '#444444', '#696969', '#929292'];
   const historyLimit = 70;
   const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const clone = value => globalThis.structuredClone ? structuredClone(value) : JSON.parse(JSON.stringify(value));
@@ -764,7 +764,7 @@
     const emptyHint = $('emptyProperties').querySelector('p');
     const count = boxedNodes.size;
     emptyHint.textContent = count ? `${count.toLocaleString()} ${count === 1 ? 'box' : 'boxes'} selected. Auto fix and Auto format apply here.` : 'Select a node or connection to edit it.';
-    $('autoFixButton').title = count ? 'Repair arrow ends at the selected boxes' : 'Repair loose arrow ends throughout the graph';
+    $('autoFixButton').title = count ? 'Space the selected boxes and rebuild their connections' : 'Space the graph and rebuild its connections';
     $('layoutButton').title = count ? 'Arrange the selected boxes' : 'Arrange the whole graph';
     if (node) {
       setValue('nodeLabel', node.label);
@@ -1058,14 +1058,45 @@
     }
   }
 
-  function autoFixAttachments() {
+  function autoFix() {
     const scope = boxedNodes.size ? boxedNodes : null;
-    const fixes = attachments.plan(graph, scope);
-    if (!fixes.length) {
-      status(scope ? 'No clear arrow fixes at the selected boxes' : 'No clear arrow fixes found');
+    const fixes = attachments.plan(graph, scope, { includeBound: false });
+    const repaired = new Map();
+    for (const fix of fixes) {
+      if (!repaired.has(fix.edge.id)) repaired.set(fix.edge.id, structuredClone(fix.edge));
+      attachments.apply([{ ...fix, edge: repaired.get(fix.edge.id) }]);
+    }
+    const projected = { ...graph, edges: graph.edges.map(edge => repaired.get(edge.id) || edge) };
+    const inferred = layout.inferRootEdges(projected, scope);
+    if (inferred.size) projected.edges = projected.edges.map(edge => inferred.has(edge.id) ? { ...edge, kind: 'tree' } : edge);
+    const withinScope = edge => (edge.from || edge.to) && (!scope ||
+      (!edge.from || scope.has(edge.from)) && (!edge.to || scope.has(edge.to)));
+    const arrange = projected.edges.some(edge => edge.kind === 'tree' && edge.from && edge.to && withinScope(edge));
+    const deltas = layout.formatNodes(projected, scope, arrange);
+    const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && !(edge.locked ?? edge.source?.locked) &&
+      (edge.points?.length || edge.waypoints?.length || Object.keys(edge.anchors || {}).length)).map(edge => edge.id));
+    if (!fixes.length && !deltas.size && !rebuild.size && !inferred.size) {
+      status(scope ? 'No fixes needed in the selection' : 'No graph fixes needed');
       return;
     }
-    change(() => attachments.apply(fixes), `Fixed ${fixes.length.toLocaleString()} arrow ${fixes.length === 1 ? 'end' : 'ends'}${scope ? ' at the selected boxes' : ''}`);
+    change(() => {
+      attachments.apply(fixes);
+      for (const edge of graph.edges) {
+        if (inferred.has(edge.id)) edge.kind = 'tree';
+        if (!rebuild.has(edge.id)) continue;
+        if (!edge.from && edge.points?.length) edge.freeFrom = edge.points[0];
+        if (!edge.to && edge.points?.length) edge.freeTo = edge.points.at(-1);
+        delete edge.points;
+        delete edge.waypoints;
+        delete edge.anchors;
+      }
+      canvas.moveNodes(deltas);
+    }, `Auto fix ${scope ? 'selection' : 'graph'} · ${deltas.size.toLocaleString()} boxes moved · ${rebuild.size.toLocaleString()} routes rebuilt` +
+      (fixes.length ? ` · ${fixes.length.toLocaleString()} arrow ends repaired` : ''));
+    if (!scope && deltas.size) {
+      const hidden = wantedHidden();
+      canvas.fit(graph.nodes.filter(node => !hidden.has(node.id)));
+    }
   }
 
   const bulletPattern = /^(\s*)(?:[-*+]|\d+[.)])\s+(\S.*)$/;
@@ -1453,7 +1484,7 @@
   listen('undoButton', 'click', undo);
   listen('redoButton', 'click', redo);
   listen('layoutButton', 'click', () => applyLayout());
-  listen('autoFixButton', 'click', autoFixAttachments);
+  listen('autoFixButton', 'click', autoFix);
   listen('generateButton', 'click', () => openGenerator());
   listen('splitButton', 'click', convertList);
   listen('outlineInput', 'input', updateGenerator);

@@ -2,8 +2,8 @@
   "use strict";
 
   const BACKGROUND = "#ffffff";
-  const ACCENT = "#6354a7";
-  const LIGHT_ACCENT = "#b7a7fa";
+  const ACCENT = "#363636";
+  const LIGHT_ACCENT = "#d3d3d3";
   const MIN = .0001;
   const MAX = 5;
   const DOUBLE_TAP_DELAY = 450;
@@ -18,6 +18,7 @@
   const center = (node) => ({ x: node.x + node.w / 2, y: node.y + node.h / 2 });
   const colorOf = (node) => palette[node?.color] || node?.color || ACCENT;
   const blank = (color) => !color || color === "transparent" || color === "#00000000";
+  const isFrame = (node) => node.kind === "frame" || node.kind === "magicframe";
   const intersects = (a, b) => a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
 
   function hitsMarquee({ node, bounds }, box) {
@@ -98,22 +99,6 @@
     return mix(mix(sa, ab, t), mix(ab, be, t), t);
   }
 
-  function fanOut(start, end) {
-    if (!start.fanDistance || start.horizontal !== end.horizontal || !end.lead) return null;
-    const axis = start.horizontal ? "x" : "y";
-    const cross = start.horizontal ? "y" : "x";
-    const direction = Math.sign(start.lead[axis] - start[axis]);
-    if ((end[axis] - start[axis]) * direction < start.fanDistance + 8 ||
-      Math.sign(end.lead[axis] - end[axis]) === direction) return null;
-    // Siblings share a cross-section, so their curves stay in port order through the fan.
-    const reach = start.fanDistance * direction;
-    const endOfFan = { [axis]: start[axis] + reach, [cross]: end[cross] };
-    if (Math.abs(start[cross] - end[cross]) < 1) return [start, end];
-    const curve = [start, { ...start, [axis]: start[axis] + reach * .47 },
-      { ...endOfFan, [axis]: start[axis] + reach * .53 }, endOfFan];
-    return [start, ...Array.from({ length: 11 }, (_, index) => cubicPoint(curve, (index + 1) / 11)), end];
-  }
-
   function buildRoute(edge, byId, routing) {
     const from = byId.get(edge.from);
     const to = byId.get(edge.to);
@@ -133,8 +118,6 @@
         ...edge.points.slice(1, -1), edge.anchors?.to || ports.fanEnd ? end : last];
     } else if (edge.waypoints?.length) {
       points = [start, ...edge.waypoints, end];
-    } else if (from !== to && (points = fanOut(start, end))) {
-      curve = false;
     } else {
       const dx = end.x - start.x;
       const dy = end.y - start.y;
@@ -147,6 +130,11 @@
           { x: from.x + from.w + loop, y: from.y + from.h + loop },
           { x: from.x + from.w, y: from.y + from.h * .65 },
         ];
+      } else if (edge.kind === "tree" && start.horizontal && end.horizontal &&
+          (dx > 0 && start.side === "right" && end.side === "left" || dx < 0 && start.side === "left" && end.side === "right")) {
+        // Matching x controls keep siblings in port order across the whole corridor.
+        points = [start, { x: start.x + dx * .29, y: start.y + dy * .16 },
+          { x: end.x - dx * .42, y: end.y }, end];
       } else {
         const sameAxis = start.horizontal === end.horizontal;
         const bend = sameAxis ? Math.min(shift, Math.max(2, Math.abs(start.horizontal ? dx : dy) * .49)) : shift;
@@ -253,7 +241,7 @@
     if (style === "dotted") ctx.setLineDash([width, width * 3]);
   }
 
-  function arrow(ctx, kind, point, adjacent, size, color, background) {
+  function arrow(ctx, kind, point, adjacent, size, color, background, clearance = false) {
     if (typeof kind !== "string" || !kind || !adjacent) return;
     ctx.save();
     ctx.translate(point.x, point.y);
@@ -266,7 +254,7 @@
     if (kind.startsWith("circle") || kind === "dot") {
       ctx.arc(-size * .43, 0, size * .45, 0, 2 * Math.PI);
       ctx.fill();
-      if (outlined) ctx.stroke();
+      if (outlined || clearance) ctx.stroke();
     } else if (kind.startsWith("diamond")) {
       ctx.moveTo(0, 0);
       ctx.lineTo(-size * .6, -size * .36);
@@ -274,7 +262,7 @@
       ctx.lineTo(-size * .6, size * .36);
       ctx.closePath();
       ctx.fill();
-      if (outlined) ctx.stroke();
+      if (outlined || clearance) ctx.stroke();
     } else if (kind === "bar") {
       ctx.moveTo(0, -size * .5);
       ctx.lineTo(0, size * .5);
@@ -356,6 +344,7 @@
     constructor(canvas, callbacks = {}) {
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d", { alpha: false });
+      this.edgeLayer = document.createElement("canvas");
       this.callbacks = callbacks;
       this.camera = { x: 0, y: 0, zoom: 1 };
       this.graph = { nodes: [], edges: [], settings: {} };
@@ -540,9 +529,11 @@
       this.routing = window.LGFRoutes.create(visibleEdges, this.nodesWithBounds);
       this.routes = visibleEdges.map((edge) => buildRoute(edge, this.byId, this.routing)).filter(Boolean);
       this.routeById = new Map(this.routes.map((route) => [route.edge.id, route]));
-      this.drawList = [...this.routes, ...this.nodesWithBounds];
+      this.drawList = this.nodesWithBounds.slice();
+      this.edgeStack = this.routes.slice().sort((a, b) =>
+        Number(a.edge.kind === "tree") - Number(b.edge.kind === "tree") || (a.edge.z ?? -1) - (b.edge.z ?? -1));
       if (this.graph.extras?.source === "excalidraw") {
-        const z = (entry) => entry.node?.z ?? entry.edge?.z ?? (entry.node ? Infinity : -1);
+        const z = (entry) => entry.node.z ?? Infinity;
         this.drawList.sort((a, b) => z(a) - z(b));
       }
       this.fullBounds = combinedBounds(this.visibleNodes, this.routes);
@@ -739,8 +730,8 @@
       const area = { left: point.x - padding, right: point.x + padding, top: point.y - padding, bottom: point.y + padding };
       let nearest = null;
       let distance = padding;
-      for (let i = this.routes.length - 1; i >= 0; i--) {
-        const route = this.routes[i];
+      for (let i = this.edgeStack.length - 1; i >= 0; i--) {
+        const route = this.edgeStack[i];
         if (!intersects(route.bounds, area)) continue;
         if (route.clips?.some((box) => point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom)) continue;
         const points = route.curve ? Array.from({ length: 17 }, (_, index) => cubicPoint(route.points, index / 16)) : route.points;
@@ -1190,11 +1181,11 @@
       ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
-      for (const entry of this.drawList) {
-        if (!intersects(entry.bounds, area)) continue;
-        if (entry.node) this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined);
-        else this.paintEdge(entry, background, light);
-      }
+      const visible = this.drawList.filter((entry) => intersects(entry.bounds, area));
+      const paint = (entry) => this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined);
+      for (const entry of visible) if (isFrame(entry.node)) paint(entry);
+      this.paintRoutes(area, visible, background, light);
+      for (const entry of visible) if (!isFrame(entry.node)) paint(entry);
       if (this.guides) this.paintGuides(light);
       if (this.connection) this.paintConnection(light);
       if (marquee) this.paintMarquee(marquee, light);
@@ -1207,7 +1198,7 @@
       while (step < 20) step *= 2;
       const firstX = ((x % step) + step) % step;
       const firstY = ((y % step) + step) % step;
-      ctx.fillStyle = light ? "#c9cdd85c" : "#ecedff23";
+      ctx.fillStyle = light ? "#cdcdcd5c" : "#eeeeee23";
       const size = .9;
       for (let dotX = firstX; dotX < this.width; dotX += step) {
         for (let dotY = firstY; dotY < this.height; dotY += step) ctx.fillRect(dotX, dotY, size, size);
@@ -1250,9 +1241,9 @@
       const radius = Math.min(4, middle, node.w / 2);
       ctx.beginPath();
       ctx.roundRect(0, 0, node.w, node.h, radius);
-      ctx.fillStyle = light ? highlighted ? "#f9f7ff" : "#ffffff" : highlighted ? "#29283a" : "#202330";
+      ctx.fillStyle = light ? highlighted ? "#f5f5f5" : "#ffffff" : highlighted ? "#2b2b2b" : "#222222";
       ctx.fill();
-      ctx.strokeStyle = highlighted ? light ? ACCENT : LIGHT_ACCENT : node.color ? colorOf(node) : light ? "#d6d8df" : "#545665";
+      ctx.strokeStyle = highlighted ? light ? ACCENT : LIGHT_ACCENT : node.color ? colorOf(node) : light ? "#d8d8d8" : "#565656";
       ctx.globalAlpha = highlighted || !node.color ? 1 : .55;
       ctx.lineWidth = (highlighted ? 1.35 : .75) / zoom;
       ctx.stroke();
@@ -1286,13 +1277,13 @@
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
       ctx.font = titleFont;
-      ctx.fillStyle = light ? "#25252c" : "#edeef2";
+      ctx.fillStyle = light ? "#262626" : "#eeeeee";
       const titleHeight = layout.titles.length * lineHeight;
       const textHeight = titleHeight + (layout.notes.length ? gap + layout.notes.length * noteLineHeight : 0);
       const startY = middle - textHeight / 2;
       layout.titles.forEach((line, index) => ctx.fillText(line, left, startY + (index + .5) * lineHeight, available));
       if (layout.notes.length) {
-        ctx.fillStyle = light ? "#646772" : "#a8aab7";
+        ctx.fillStyle = light ? "#666666" : "#aaaaaa";
         ctx.font = noteFont;
         const noteY = startY + titleHeight + gap;
         layout.notes.forEach((line, index) => ctx.fillText(line, left, noteY + (index + .5) * noteLineHeight, available));
@@ -1303,7 +1294,7 @@
     paintImported(node, style, light) {
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
-      const stroke = style.strokeColor || (light ? "#25232e" : "#dcd7f4");
+      const stroke = style.strokeColor || (light ? "#262626" : "#dddddd");
       ctx.globalAlpha = clamp(number(style.opacity, 100) / 100, 0, 1);
       ctx.lineWidth = Math.max(.45 / zoom, number(style.strokeWidth, 1));
       ctx.strokeStyle = stroke;
@@ -1357,11 +1348,17 @@
       ctx.fillStyle = color;
       ctx.textBaseline = "top";
       ctx.textAlign = align;
-      const textHeight = lineHeight * lines.length;
-      const startY = style.verticalAlign === "bottom" ? node.h - textHeight - inset :
-        style.verticalAlign === "middle" || !textOnly && !style.verticalAlign ? (node.h - textHeight) / 2 : inset;
+      const textHeight = Math.max(size, lineHeight) + lineHeight * Math.max(0, lines.length - 1);
+      const textScale = Math.min(1, Math.max(1, node.h - inset * 2) / textHeight);
+      const height = textHeight * textScale;
+      const startY = style.verticalAlign === "bottom" ? node.h - height - inset :
+        style.verticalAlign === "middle" || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
       const startX = align === "center" ? node.w / 2 : align === "right" ? node.w - inset : inset;
-      lines.forEach((line, index) => ctx.fillText(line, startX, startY + index * lineHeight));
+      ctx.save();
+      ctx.translate(0, startY);
+      ctx.scale(1, textScale);
+      lines.forEach((line, index) => ctx.fillText(line, startX, index * lineHeight, available));
+      ctx.restore();
     }
 
     paintImage(node) {
@@ -1379,10 +1376,10 @@
       }
       const image = url ? cached?.image : null;
       if (!image?.complete || !image.naturalWidth) {
-        ctx.fillStyle = "#8c8e9a22";
+        ctx.fillStyle = "#8f8f8f22";
         ctx.fillRect(0, 0, node.w, node.h);
         const inset = Math.min(8, node.w * .1);
-        ctx.fillStyle = "#696b76";
+        ctx.fillStyle = "#6a6a6a";
         ctx.font = Math.min(15, node.h / 3) + "px system-ui, sans-serif";
         ctx.textBaseline = "middle";
         ctx.fillText(node.label || "Image", inset, node.h / 2, node.w - inset * 2);
@@ -1401,64 +1398,93 @@
       }
     }
 
-    paintEdge(route, background, light) {
-      const ctx = this.ctx;
+    paintRoutes(area, nodes, background, light) {
+      const routes = this.edgeStack.filter((route) => intersects(route.bounds, area));
+      if (!routes.length) return;
+      const layer = this.edgeLayer;
+      if (layer.width !== this.canvas.width) layer.width = this.canvas.width;
+      if (layer.height !== this.canvas.height) layer.height = this.canvas.height;
+      const ctx = layer.getContext("2d");
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, layer.width, layer.height);
+      ctx.setTransform(this.ctx.getTransform());
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      for (const route of routes) this.paintEdge(ctx, route, background, light);
+      for (const route of routes) if (route.edge.label && number(route.edge.textStyle?.opacity, 100) > 0) {
+        this.paintEdgeLabel(ctx, route, background, light);
+      }
+
+      // This is an edge-only layer, so clearing the clearance never erases graph content.
+      const padding = .85 / this.camera.zoom;
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.fillStyle = "black";
+      for (const { node, bounds: { left, top, right, bottom } } of nodes) {
+        if (!isFrame(node)) ctx.fillRect(left - padding, top - padding, right - left + 2 * padding, bottom - top + 2 * padding);
+      }
+      ctx.restore();
+      this.ctx.save();
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.ctx.drawImage(layer, 0, 0);
+      this.ctx.restore();
+    }
+
+    paintEdge(ctx, route, background, light) {
       const { edge, points, curve } = route;
       const zoom = this.camera.zoom;
       const selected = this.selection?.kind === "edge" && this.selection.id === edge.id;
       const style = edge.style || {};
       const imported = Boolean(edge.style || edge.source);
-      const normalColor = light ? "#a2a6b1" : "#858793";
+      const normalColor = light ? "#a6a6a6" : "#888888";
       const color = selected ? light ? ACCENT : LIGHT_ACCENT : style.strokeColor || edge.color || normalColor;
       const lineWidth = selected ? 1.7 / zoom : Math.max(.7 / zoom, number(style.strokeWidth, 1));
-      ctx.save();
-      const movingNode = this.drag?.type === "node" && this.drag.moved ? this.boundsById.get(this.drag.node.id)?.bounds : null;
-      const mask = movingNode && intersects(route.bounds, movingNode) ? [...(route.clips || []), movingNode] : route.clips;
-      if (mask?.length) {
-        const view = cameraBounds(this.camera, this.width, this.height, 24);
-        for (const box of mask) {
-          ctx.beginPath();
-          ctx.rect(view.left, view.top, view.right - view.left, view.bottom - view.top);
-          ctx.rect(box.left, box.top, box.right - box.left, box.bottom - box.top);
-          ctx.clip("evenodd");
+      const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
+      if (!alpha || blank(color)) return;
+      const corner = route.rounded ?? (style.roundness && !edge.source?.elbowed ? .14 : 0);
+      const path = new Path2D();
+      path.moveTo(points[0].x, points[0].y);
+      if (curve) {
+        path.bezierCurveTo(points[1].x, points[1].y, points[2].x, points[2].y, points[3].x, points[3].y);
+      } else if (corner && points.length > 2) {
+        for (let i = 1; i < points.length - 1; i++) {
+          const [before, turn, after] = window.LGFRoutes.roundedCorner(points[i - 1], points[i], points[i + 1], corner);
+          path.lineTo(before.x, before.y);
+          path.quadraticCurveTo(turn.x, turn.y, after.x, after.y);
         }
+        path.lineTo(points.at(-1).x, points.at(-1).y);
+      } else {
+        for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
       }
+      const size = Math.max(7.5, lineWidth * 4.8);
+      const start = style.startArrowhead, end = imported ? style.endArrowhead : "arrow";
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.strokeStyle = "black";
+      ctx.lineWidth = lineWidth + 3 / zoom;
+      ctx.setLineDash([]);
+      ctx.stroke(path);
+      arrow(ctx, start, points[0], points[1], size, "black", "black", true);
+      arrow(ctx, end, points.at(-1), points.at(-2), size, "black", "black", true);
+      ctx.globalCompositeOperation = "source-over";
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;
-      ctx.globalAlpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
+      ctx.globalAlpha = alpha;
       dash(ctx, style.strokeStyle || (!imported && edge.kind === "link" ? "dashed" : null), lineWidth);
-      ctx.beginPath();
-      ctx.moveTo(points[0].x, points[0].y);
-      if (curve) {
-        ctx.bezierCurveTo(points[1].x, points[1].y, points[2].x, points[2].y, points[3].x, points[3].y);
-      } else if (route.rounded !== false && style.roundness && points.length > 2 && !edge.source?.elbowed) {
-        for (let i = 1; i < points.length - 1; i++) {
-          const before = mix(points[i], points[i - 1], .14);
-          const after = mix(points[i], points[i + 1], .14);
-          ctx.lineTo(before.x, before.y);
-          ctx.quadraticCurveTo(points[i].x, points[i].y, after.x, after.y);
-        }
-        ctx.lineTo(points.at(-1).x, points.at(-1).y);
-      } else {
-        for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
-      }
-      ctx.stroke();
-      const size = Math.max(7.5, lineWidth * 4.8);
-      arrow(ctx, style.startArrowhead, points[0], points[1], size, color, background);
-      arrow(ctx, imported ? style.endArrowhead : "arrow", points.at(-1), points.at(-2), size, color, background);
-      if (edge.label) this.paintEdgeLabel(route, background, light);
+      ctx.stroke(path);
+      arrow(ctx, start, points[0], points[1], size, color, background);
+      arrow(ctx, end, points.at(-1), points.at(-2), size, color, background);
       ctx.restore();
     }
 
-    paintEdgeLabel(route, background, light) {
-      const ctx = this.ctx;
+    paintEdgeLabel(ctx, route, background, light) {
       const { points, curve, edge } = route;
       const mid = routeMiddle(points, curve);
       const style = edge.textStyle || {};
       const size = number(style.fontSize, 12);
       const lineSize = size * number(style.lineHeight, 1.16);
       const lines = String(edge.label).split(/\r?\n/);
-      ctx.globalAlpha = clamp(number(style.opacity, 100) / 100, 0, 1);
+      ctx.save();
       ctx.fillStyle = background;
       ctx.font = size + "px Arial, system-ui, sans-serif";
       ctx.textBaseline = "middle";
@@ -1466,8 +1492,10 @@
       const labelWidth = Math.max(...lines.map((line) => ctx.measureText(line).width)) + 10;
       const labelHeight = lineSize * lines.length + 4;
       ctx.fillRect(mid.x - labelWidth / 2, mid.y - labelHeight / 2, labelWidth, labelHeight);
-      ctx.fillStyle = style.strokeColor || (light ? "#545664" : "#c8cad3");
+      ctx.globalAlpha = clamp(number(style.opacity, 100) / 100, 0, 1);
+      ctx.fillStyle = style.strokeColor || (light ? "#565656" : "#cacaca");
       lines.forEach((line, i) => ctx.fillText(line, mid.x, mid.y + (i - (lines.length - 1) / 2) * lineSize));
+      ctx.restore();
     }
 
     paintGuides(light) {
@@ -1475,7 +1503,7 @@
       const zoom = this.camera.zoom;
       const outset = 13 / zoom;
       ctx.save();
-      ctx.strokeStyle = light ? "#9c8fd0" : LIGHT_ACCENT;
+      ctx.strokeStyle = light ? "#929292" : LIGHT_ACCENT;
       ctx.lineWidth = 1 / zoom;
       ctx.setLineDash([4 / zoom, 4 / zoom]);
       ctx.beginPath();
@@ -1517,7 +1545,7 @@
       const { left, top, right, bottom } = box;
       const ctx = this.ctx;
       ctx.save();
-      ctx.fillStyle = light ? "#6354a71a" : "#b7a7fa25";
+      ctx.fillStyle = light ? "#3636361a" : "#d3d3d325";
       ctx.strokeStyle = light ? ACCENT : LIGHT_ACCENT;
       ctx.lineWidth = 1 / this.camera.zoom;
       ctx.fillRect(left, top, right - left, bottom - top);
@@ -1538,7 +1566,7 @@
           const radius = 5 / zoom;
           ctx.lineWidth = 1.15 / zoom;
           ctx.strokeStyle = accent;
-          ctx.fillStyle = this.hoverGrip === node ? light ? "#e9e2fc" : "#3b3457" : background;
+          ctx.fillStyle = this.hoverGrip === node ? light ? "#e5e5e5" : "#3a3a3a" : background;
           ctx.beginPath();
           ctx.arc(x, y, radius, 0, Math.PI * 2);
           ctx.fill();
@@ -1572,7 +1600,7 @@
       const pixelWidth = canvas.width;
       const pixelHeight = canvas.height;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.fillStyle = "#f7f8fa";
+      ctx.fillStyle = "#f8f8f8";
       ctx.fillRect(0, 0, pixelWidth, pixelHeight);
       if (!this.fullBounds) return;
       if (!this.mapCache || this.mapCache.width !== pixelWidth || this.mapCache.height !== pixelHeight) {
@@ -1586,7 +1614,7 @@
         cache.height = pixelHeight;
         const map = cache.getContext("2d");
         map.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * x, dpr * y);
-        map.strokeStyle = "#a7abb5";
+        map.strokeStyle = "#ababab";
         map.lineWidth = .65 / scale;
         map.beginPath();
         for (const { points } of this.routes) {
@@ -1596,7 +1624,7 @@
         map.stroke();
         for (const node of this.visibleNodes) {
           const color = colorOf(node);
-          map.fillStyle = node.source && lightColor(color) ? "#868997" : color;
+          map.fillStyle = node.source && lightColor(color) ? "#888888" : color;
           map.fillRect(node.x, node.y, Math.max(1 / scale, node.w), Math.max(1 / scale, node.h));
         }
         this.mapCache = cache;
@@ -1609,8 +1637,8 @@
       const rectY = (y + view.top * scale) * dpr;
       const rectW = (view.right - view.left) * scale * dpr;
       const rectH = (view.bottom - view.top) * scale * dpr;
-      ctx.strokeStyle = "#8775c4";
-      ctx.fillStyle = "#8573c419";
+      ctx.strokeStyle = "#777777";
+      ctx.fillStyle = "#77777719";
       ctx.lineWidth = dpr;
       ctx.fillRect(rectX, rectY, rectW, rectH);
       ctx.strokeRect(rectX, rectY, rectW, rectH);
