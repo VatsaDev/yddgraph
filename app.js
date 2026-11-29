@@ -41,6 +41,11 @@
   let contextMenu;
   let generateSource;
   let hoveredNodeId;
+  let searchCorpus;
+  let searchJob;
+  let shownSearch;
+  let searchTimer;
+  let semanticEnginePromise;
 
   const canvas = new window.LGFCanvas($('graphCanvas'), {
     onSelect: (id, kind) => select(id, kind),
@@ -191,6 +196,7 @@
 
   function refresh() {
     tree = layout.hierarchy(graph);
+    searchCorpus = null;
     if (selection.kind === 'node' && !tree.nodes.has(selection.id)) selection.id = null;
     if (selection.kind === 'edge' && !graph.edges.some(edge => edge.id === selection.id)) selection.id = null;
     const hidden = wantedHidden();
@@ -247,7 +253,7 @@
     if (expanded) {
       if (canvas.setHidden) canvas.setHidden(wantedHidden());
       else canvas.setCollapsed(collapsed);
-      renderOutline();
+      if (!$('outlineSearch').value) renderOutline();
     }
     select(id, 'node', true);
     scheduleSave();
@@ -270,7 +276,7 @@
     const current = selection.kind === 'node' ? selection.id : null;
     for (const [id, row] of outlineRows) {
       row.classList.toggle('active', id === current || boxedNodes.has(id));
-      const label = row.lastElementChild;
+      const label = row.matches('button') ? row : row.lastElementChild;
       if (id === current) label.setAttribute('aria-current', 'true');
       else if (label.hasAttribute('aria-current')) label.removeAttribute('aria-current');
     }
@@ -281,7 +287,16 @@
   function renderOutline() {
     const container = $('outlineTree');
     if (!container) return;
-    const query = $('outlineSearch')?.value.trim().toLocaleLowerCase() || '';
+    if ($('outlineSearch').value) {
+      queueSearch();
+      return;
+    }
+    cancelSearch();
+    shownSearch = null;
+    searchStatus('');
+    container.classList.remove('search-results');
+    container.inert = false;
+    container.removeAttribute('aria-busy');
     outlineRows.clear();
     const fragment = document.createDocumentFragment();
     const hidden = new Set();
@@ -290,18 +305,17 @@
     for (const id of tree.order) {
       const node = tree.nodes.get(id);
       const parent = tree.parent.get(id);
-      if (!query && (hidden.has(parent) || collapsed.has(parent) || outlineFolded.has(parent))) {
+      if (hidden.has(parent) || collapsed.has(parent) || outlineFolded.has(parent)) {
         hidden.add(id);
         continue;
       }
-      if (query && !`${node.label || ''}\n${node.body || ''}`.toLocaleLowerCase().includes(query)) continue;
       matches++;
       if (shown >= 1500) continue;
       shown++;
       const row = document.createElement('div');
       row.className = 'outline-row';
       outlineRows.set(id, row);
-      row.style.setProperty('--depth', query ? 0 : Math.min(12, tree.depth.get(id)));
+      row.style.setProperty('--depth', tree.depth.get(id));
       const isActive = selection.kind === 'node' && selection.id === id;
       if (isActive || boxedNodes.has(id)) row.classList.add('active');
 
@@ -310,7 +324,6 @@
       if (tree.children.has(id)) {
         const open = !collapsed.has(id) && !outlineFolded.has(id);
         disclosure.type = 'button';
-        disclosure.textContent = open ? '⌄' : '›';
         disclosure.setAttribute('aria-label', `${open ? 'Collapse' : 'Expand'} ${nodeName(node)}`);
         disclosure.setAttribute('aria-expanded', String(open));
         disclosure.addEventListener('click', () => toggleBranch(id));
@@ -322,12 +335,9 @@
       button.type = 'button';
       button.title = nodeName(node);
       if (isActive) button.setAttribute('aria-current', 'true');
-      const dot = document.createElement('span');
-      dot.className = 'outline-dot';
-      dot.style.setProperty('--branch-color', node.color || node.style?.strokeColor || palette[0]);
       const label = document.createElement('span');
       label.textContent = nodeName(node);
-      button.append(dot, label);
+      button.append(label);
       button.addEventListener('click', () => revealNode(id));
       row.append(button);
       fragment.append(row);
@@ -335,11 +345,218 @@
     if (!matches || matches > shown) {
       const note = document.createElement('p');
       note.className = 'outline-note';
-      note.textContent = matches > shown ? `Showing ${shown.toLocaleString()} of ${matches.toLocaleString()}. Search to narrow the list.` : query ? 'No matching nodes.' : 'Add a node to begin.';
+      note.textContent = matches > shown ? `Showing ${shown.toLocaleString()} of ${matches.toLocaleString()}. Search to narrow the list.` : 'Add a node to begin.';
       fragment.append(note);
     }
     container.replaceChildren(fragment);
-    setText('outlineCount', (query ? matches : graph.nodes.length).toLocaleString());
+    setText('outlineCount', graph.nodes.length.toLocaleString());
+  }
+
+  function getSearchCorpus() {
+    if (searchCorpus) return searchCorpus;
+    const neighbors = new Map();
+    const edgeLabels = new Map();
+    const addNeighbor = (from, to, edge) => {
+      const other = tree.nodes.get(to);
+      if (!tree.nodes.has(from) || !other || from === to) return;
+      if (!neighbors.has(from)) neighbors.set(from, new Set());
+      const links = neighbors.get(from);
+      if (links.size < 16) links.add(nodeName(other));
+      if (edge.label) {
+        if (!edgeLabels.has(from)) edgeLabels.set(from, new Set());
+        edgeLabels.get(from).add(edge.label);
+      }
+    };
+    for (const edge of graph.edges) {
+      addNeighbor(edge.from, edge.to, edge);
+      addNeighbor(edge.to, edge.from, edge);
+    }
+    const trails = new Map();
+    const records = tree.order.map(id => {
+      const node = tree.nodes.get(id);
+      const parent = tree.parent.get(id);
+      const context = parent == null ? '' : trails.get(parent) || '';
+      const fullPath = context ? `${context} › ${nodeName(node)}` : nodeName(node);
+      const rootName = fullPath.split(' › ', 1)[0].slice(0, 130);
+      trails.set(id, fullPath.length > 1800 ? `${rootName} › … › ${fullPath.slice(-1640).replace(/^.*? › /, '')}` : fullPath);
+      const asset = graph.assets[node.assetId];
+      const links = [node.link, asset?.reference, ...(edgeLabels.get(id) || []), ...(neighbors.get(id) || [])].filter(Boolean).join('\n');
+      return { id, label: node.label || nodeName(node), body: node.body || '', context, links, kind: node.kind || 'node' };
+    });
+    searchCorpus = { records, byId: new Map(records.map(item => [item.id, item])), index: window.LGFSearch.create(records) };
+    return searchCorpus;
+  }
+
+  function searchPassages(corpus) {
+    if (corpus.passages) return corpus.passages;
+    const entries = [];
+    const byId = new Map();
+    const add = (record, body, index) => {
+      const id = JSON.stringify([record.id, index]);
+      const context = record.context.split(' › ').slice(-2).join(' ').split(/\s+/).slice(-10).join(' ');
+      const label = record.label.split(/\s+/).slice(0, 10).join(' ');
+      entries.push({ id, label, body, context });
+      byId.set(id, { id: record.id, preview: body });
+    };
+    for (const record of corpus.records) {
+      const tokens = record.body.trim().split(/\s+/).filter(Boolean);
+      if (!tokens.length) add(record, '', 0);
+      for (let i = 0; i < tokens.length; i += 24) {
+        add(record, tokens.slice(i, i + 30).join(' '), i);
+        if (i + 30 >= tokens.length) break;
+      }
+    }
+    return corpus.passages = { entries, byId };
+  }
+
+  function cancelSearch() {
+    clearTimeout(searchTimer);
+    searchJob?.controller.abort();
+    searchJob = null;
+  }
+
+  function searchStatus(message, error = false) {
+    const output = $('outlineSearchStatus');
+    output.textContent = message;
+    output.hidden = !message;
+    if (error) output.dataset.state = 'error';
+    else delete output.dataset.state;
+  }
+
+  function queueSearch() {
+    cancelSearch();
+    const query = $('outlineSearch').value;
+    if (!query) { renderOutline(); return null; }
+    const job = { spec: window.LGFSearch.plan(query, $('outlineSearchMode').value), controller: new AbortController(), shown: 90 };
+    searchJob = job;
+    const container = $('outlineTree');
+    container.inert = true;
+    container.setAttribute('aria-busy', 'true');
+    searchTimer = setTimeout(() => runSearch(job), 115);
+    return job;
+  }
+
+  function labelFragment(value, className, match) {
+    const span = document.createElement('span');
+    span.className = className;
+    if (match?.start >= 0 && match.end > match.start && match.start < value.length) {
+      const mark = document.createElement('mark');
+      mark.textContent = value.slice(match.start, match.end);
+      span.append(value.slice(0, match.start), mark, value.slice(match.end));
+    } else span.textContent = value;
+    return span;
+  }
+
+  function drawSearch(job, corpus, response, message = '', error = false) {
+    if (job !== searchJob) return;
+    const container = $('outlineTree');
+    const resultRows = document.createDocumentFragment();
+    const previous = shownSearch === job ? container.scrollTop : 0;
+    const focusedId = container.contains(document.activeElement) ? document.activeElement.dataset?.nodeId : undefined;
+    outlineRows.clear();
+    container.classList.add('search-results');
+    container.inert = false;
+    container.removeAttribute('aria-busy');
+    for (const result of response.results.slice(0, job.shown)) {
+      const entry = corpus.byId.get(result.id);
+      if (!entry) continue;
+      const detail = corpus.index.display(result);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'search-result outline-label';
+      button.dataset.nodeId = result.id;
+      button.title = detail.path ? `${detail.path} › ${entry.label}` : entry.label;
+      button.append(labelFragment(entry.label, 'search-result-label', detail.labelHit));
+      if (detail.path) button.append(labelFragment(detail.path, 'search-result-path', detail.pathHit));
+      if (detail.snippet && detail.snippet !== detail.path) button.append(labelFragment(detail.snippet, 'search-result-snippet', detail.snippetHit));
+      button.addEventListener('click', () => { if (job === searchJob) revealNode(result.id); });
+      outlineRows.set(result.id, button);
+      resultRows.append(button);
+    }
+    if (response.results.length > job.shown) {
+      const more = document.createElement('button');
+      more.className = 'search-result search-more';
+      more.type = 'button';
+      more.textContent = `Show ${Math.min(90, response.results.length - job.shown).toLocaleString()} more`;
+      more.addEventListener('click', () => {
+        const next = response.results[job.shown];
+        job.shown += 90;
+        drawSearch(job, corpus, response, message, error);
+        outlineRows.get(next.id)?.focus();
+      });
+      resultRows.append(more);
+    }
+    container.replaceChildren(resultRows);
+    container.scrollTop = previous;
+    if (focusedId !== undefined) (outlineRows.get(focusedId) || $('outlineSearch')).focus({ preventScroll: true });
+    markOutlineSelection();
+    shownSearch = job;
+    setText('outlineCount', response.total.toLocaleString());
+    const count = response.total ? `${response.total.toLocaleString()} ${response.total === 1 ? 'result' : 'results'}` : 'No matches';
+    searchStatus(message || count, error);
+    if (job.activate && response.results.length) {
+      const first = container.querySelector('.outline-label');
+      const action = job.activate;
+      job.activate = null;
+      if (action === 'click') first?.click();
+      else first?.focus();
+    }
+  }
+
+  function getSemantic() {
+    if (!semanticEnginePromise) {
+      semanticEnginePromise = window.LGFSemantic.createSemantic().catch(error => { semanticEnginePromise = null; throw error; });
+    }
+    return semanticEnginePromise;
+  }
+
+  async function runSearch(job) {
+    const { spec, controller } = job;
+    const { signal } = controller;
+    if (signal.aborted || job.started) return;
+    job.started = true;
+    const corpus = getSearchCorpus();
+    let lexical = { total: 0, results: [] };
+    try {
+      if (spec.mode === 'regex') {
+        searchStatus('Matching regular expression…');
+        const response = await corpus.index.regex(spec, { signal, limit: corpus.records.length });
+        drawSearch(job, corpus, response);
+        return;
+      }
+      if (spec.mode !== 'semantic') {
+        lexical = corpus.index.query(spec, corpus.records.length);
+        if (spec.mode === 'exact' || !spec.meaning || lexical.total >= 20 || !corpus.records.length) {
+          drawSearch(job, corpus, lexical);
+          return;
+        }
+      } else if (!spec.meaning || !corpus.records.length) {
+        drawSearch(job, corpus, lexical, spec.meaning ? '' : 'Enter words to search by meaning.');
+        return;
+      }
+      const pending = lexical.total ? `${lexical.total} text ${lexical.total === 1 ? 'match' : 'matches'} · searching meaning…` : 'Searching meaning…';
+      drawSearch(job, corpus, lexical, pending);
+      const engine = await getSemantic();
+      if (signal.aborted) return;
+      const passages = searchPassages(corpus);
+      const ranked = await engine.search(spec.query, passages.entries, { signal });
+      const seen = new Set(lexical.results.map(result => result.id));
+      const related = [];
+      for (const row of ranked) {
+        const found = passages.byId.get(row.id);
+        if (!found || seen.has(found.id) || !Number.isFinite(row.score)) continue;
+        seen.add(found.id);
+        related.push({ id: found.id, preview: found.preview, score: row.score });
+        if (related.length >= (spec.mode === 'semantic' ? 60 : 18)) break;
+      }
+      const backend = engine.backend === 'webgpu' ? 'WebGPU' : 'CPU';
+      const message = related.length ? `${lexical.total ? `${lexical.total} text · ` : ''}${related.length} closest by meaning · ${backend}` : '';
+      drawSearch(job, corpus, { total: lexical.total + related.length, results: lexical.results.concat(related) }, message);
+    } catch (error) {
+      if (signal.aborted || error?.name === 'AbortError') return;
+      const message = spec.mode === 'regex' ? error.message : 'Semantic search is unavailable. Text search still works.';
+      drawSearch(job, corpus, lexical, message, true);
+    }
   }
 
   function colorValue(value) { return /^#[0-9a-f]{6}$/i.test(value || '') ? value : palette[0]; }
@@ -1037,9 +1254,37 @@
   listen('generateCancel', 'click', () => $('generateDialog').close());
   listen('generateDialog', 'close', () => { generateSource = null; });
   listen('outlineSearch', 'input', renderOutline);
+  listen('outlineSearchMode', 'change', renderOutline);
   listen('outlineSearch', 'keydown', event => {
-    if (event.key !== 'Enter') return;
-    $('outlineTree').querySelector('.outline-label')?.click();
+    if (event.key === 'Escape' && event.target.value) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.target.value = '';
+      renderOutline();
+      return;
+    }
+    if (event.key !== 'Enter' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const action = event.key === 'Enter' ? 'click' : 'focus';
+    const first = $('outlineTree').querySelector('.outline-label');
+    if (first && (!searchJob || shownSearch === searchJob)) {
+      first[action]();
+      return;
+    }
+    if (searchJob) {
+      searchJob.activate = action;
+      clearTimeout(searchTimer);
+      runSearch(searchJob);
+    }
+  });
+  listen('outlineTree', 'keydown', event => {
+    if (!event.target.matches('.search-result') || !['ArrowDown', 'ArrowUp', 'Escape'].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') { $('outlineSearch').focus(); return; }
+    const next = event.key === 'ArrowDown' ? event.target.nextElementSibling : event.target.previousElementSibling;
+    if (next?.matches('button')) next.focus();
+    else if (event.key === 'ArrowUp') $('outlineSearch').focus();
   });
   listen('childButton', 'click', () => { if (selectedNode()) addNode(selectedNode()); });
   listen('deleteNodeButton', 'click', removeSelection);
