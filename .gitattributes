@@ -1,0 +1,6 @@
+# Keep the pinned visual artifacts byte-identical across checkouts.
+/vision/*.onnx -text
+/vision/*.json -text
+# Preserve original whitespace in redistributed third-party files.
+/vision/vendor/** -text -whitespace
+/vision/TinyCLIP-LICENSE.txt -text -whitespace

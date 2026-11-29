@@ -22,7 +22,7 @@
     }
     if (mode === 'exact') return { mode, query };
     if (mode === 'text') return { mode, query };
-    if (mode === 'semantic') return { mode, query, meaning: !!terms(query).length };
+    if (mode === 'semantic' || mode === 'images' || mode === 'image-categories') return { mode, query, meaning: !!terms(query).length };
     return { mode: 'any', query, meaning: !syntax.test(query) && canonical(query).length >= 3 };
   }
 

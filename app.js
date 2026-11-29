@@ -46,6 +46,9 @@
   let shownSearch;
   let searchTimer;
   let semanticEnginePromise;
+  let visualEnginePromise;
+  let lastVisualAssets = [];
+  let imageQueryNodeId = null;
 
   const canvas = new window.LGFCanvas($('graphCanvas'), {
     onSelect: (id, kind) => select(id, kind),
@@ -253,7 +256,7 @@
     if (expanded) {
       if (canvas.setHidden) canvas.setHidden(wantedHidden());
       else canvas.setCollapsed(collapsed);
-      if (!$('outlineSearch').value) renderOutline();
+      if (!$('outlineSearch').value && imageQueryNodeId == null) renderOutline();
     }
     select(id, 'node', true);
     scheduleSave();
@@ -286,8 +289,17 @@
 
   function renderOutline() {
     const container = $('outlineTree');
+    const input = $('outlineSearch');
     if (!container) return;
-    if ($('outlineSearch').value) {
+    const searchMode = $('outlineSearchMode').value;
+    const imagesOnly = searchMode === 'images';
+    const example = imagesOnly ? tree.nodes.get(imageQueryNodeId) : null;
+    if (!imageData(example?.assetId)) imageQueryNodeId = null;
+    const action = searchMode === 'image-categories' ? 'Search image categories' : imagesOnly ? 'Describe an image' : 'Search nodes';
+    input.placeholder = imageQueryNodeId == null ? action : `Similar to ${nodeName(example)}`;
+    input.setAttribute('aria-label', input.placeholder);
+    hide('clearImageQuery', imageQueryNodeId == null);
+    if (input.value || imageQueryNodeId != null) {
       queueSearch();
       return;
     }
@@ -383,8 +395,45 @@
       const links = [node.link, asset?.reference, ...(edgeLabels.get(id) || []), ...(neighbors.get(id) || [])].filter(Boolean).join('\n');
       return { id, label: node.label || nodeName(node), body: node.body || '', context, links, kind: node.kind || 'node' };
     });
-    searchCorpus = { records, byId: new Map(records.map(item => [item.id, item])), index: window.LGFSearch.create(records) };
+    let index;
+    searchCorpus = {
+      records, byId: new Map(records.map(item => [item.id, item])),
+      get index() { return index ||= window.LGFSearch.create(records); }
+    };
     return searchCorpus;
+  }
+
+  function localImageData(value) {
+    return typeof value === 'string' && /^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(value) ? value : '';
+  }
+
+  function imageData(assetId) {
+    if (assetId == null) return '';
+    const asset = graph.assets[assetId];
+    return localImageData(typeof asset === 'string' ? asset : asset?.dataURL);
+  }
+
+  function visualCatalog(corpus) {
+    if (corpus.visual) return corpus.visual;
+    const owners = new Map();
+    for (const [id, node] of tree.nodes) {
+      if (node.assetId == null) continue;
+      const assetId = String(node.assetId);
+      if (!owners.has(assetId)) owners.set(assetId, []);
+      owners.get(assetId).push(id);
+    }
+    const available = new Map();
+    let missing = 0;
+    for (const id of [...owners.keys()].sort()) {
+      const dataURL = imageData(id);
+      if (dataURL) available.set(id, dataURL);
+      else missing++;
+    }
+    if (available.size !== lastVisualAssets.length ||
+      lastVisualAssets.some(({ id, dataURL }) => available.get(id) !== dataURL)) {
+      lastVisualAssets = [...available].map(([id, dataURL]) => ({ id, dataURL }));
+    }
+    return corpus.visual = { assets: lastVisualAssets, available, owners, missing };
   }
 
   function searchPassages(corpus) {
@@ -426,8 +475,12 @@
   function queueSearch() {
     cancelSearch();
     const query = $('outlineSearch').value;
-    if (!query) { renderOutline(); return null; }
-    const job = { spec: window.LGFSearch.plan(query, $('outlineSearchMode').value), controller: new AbortController(), shown: 90 };
+    const assetId = tree.nodes.get(imageQueryNodeId)?.assetId;
+    const image = imageData(assetId);
+    if (!query && !image) { renderOutline(); return null; }
+    const spec = image ? { mode: 'images', query: { image, excludeId: String(assetId) }, meaning: true } :
+      window.LGFSearch.plan(query, $('outlineSearchMode').value);
+    const job = { spec, controller: new AbortController(), shown: 90 };
     searchJob = job;
     const container = $('outlineTree');
     container.inert = true;
@@ -460,15 +513,35 @@
     for (const result of response.results.slice(0, job.shown)) {
       const entry = corpus.byId.get(result.id);
       if (!entry) continue;
-      const detail = corpus.index.display(result);
+      const detail = result.image && !result.hit && !result.preview
+        ? { path: entry.context }
+        : corpus.index.display(result);
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'search-result outline-label';
       button.dataset.nodeId = result.id;
       button.title = detail.path ? `${detail.path} › ${entry.label}` : entry.label;
-      button.append(labelFragment(entry.label, 'search-result-label', detail.labelHit));
-      if (detail.path) button.append(labelFragment(detail.path, 'search-result-path', detail.pathHit));
-      if (detail.snippet && detail.snippet !== detail.path) button.append(labelFragment(detail.snippet, 'search-result-snippet', detail.snippetHit));
+      const copy = result.image ? document.createElement('span') : button;
+      if (result.image) {
+        button.classList.add('has-image');
+        copy.className = 'search-result-copy';
+        const thumbnail = document.createElement('img');
+        thumbnail.className = 'search-result-thumbnail';
+        thumbnail.alt = '';
+        thumbnail.loading = 'lazy';
+        thumbnail.decoding = 'async';
+        thumbnail.src = result.image.url;
+        button.append(thumbnail, copy);
+      }
+      copy.append(labelFragment(entry.label, 'search-result-label', detail.labelHit));
+      if (detail.path) copy.append(labelFragment(detail.path, 'search-result-path', detail.pathHit));
+      if (detail.snippet && detail.snippet !== detail.path) copy.append(labelFragment(detail.snippet, 'search-result-snippet', detail.snippetHit));
+      if (result.image) {
+        const score = document.createElement('span');
+        score.className = 'search-result-score';
+        score.textContent = `Image · similarity ${result.image.score.toFixed(2)}`;
+        copy.append(score);
+      }
       button.addEventListener('click', () => { if (job === searchJob) revealNode(result.id); });
       outlineRows.set(result.id, button);
       resultRows.append(button);
@@ -510,53 +583,170 @@
     return semanticEnginePromise;
   }
 
+  function getVisual() {
+    if (!visualEnginePromise) {
+      visualEnginePromise = Promise.resolve()
+        .then(() => window.LGFVisualSearch.createVisualSearch())
+        .catch(error => { visualEnginePromise = null; throw error; });
+    }
+    return visualEnginePromise;
+  }
+
+  const searchBackend = backend => ({
+    webgpu: 'WebGPU', hybrid: 'WebGPU + CPU', wasm: 'CPU', cpu: 'CPU',
+  })[backend] || '';
+  const withBackend = (message, backend) => backend ? `${message} · ${backend}` : message;
+
+  async function findNotes(corpus, spec, lexical, signal) {
+    const engine = await getSemantic();
+    signal.throwIfAborted();
+    const passages = searchPassages(corpus);
+    const ranked = await engine.search(spec.query, passages.entries, { signal });
+    const seen = new Set(lexical.results.map(result => result.id));
+    const results = [];
+    for (const row of ranked) {
+      const found = passages.byId.get(row.id);
+      if (!found || seen.has(found.id) || !Number.isFinite(row.score)) continue;
+      seen.add(found.id);
+      results.push({ id: found.id, preview: found.preview, score: row.score });
+      if (results.length >= (spec.mode === 'semantic' ? 60 : 18)) break;
+    }
+    return { results, backend: searchBackend(engine.backend) };
+  }
+
+  async function findImages(catalog, query, { limit, ranking, minimum, signal, onProgress }) {
+    const engine = await getVisual();
+    signal.throwIfAborted();
+    const response = await engine.search(query, catalog.assets, { limit, ranking, signal, onProgress });
+    const results = [];
+    const seen = new Set();
+    for (const row of response.results) {
+      const id = catalog.owners.get(row.id)?.[0];
+      const url = localImageData(row.thumbnail) || catalog.available.get(row.id);
+      if (id == null || !url || seen.has(id) || !Number.isFinite(row.score) || row.score < minimum) continue;
+      seen.add(id);
+      results.push({ id, image: { url, score: row.score } });
+    }
+    return { results, failed: response.failed || 0, backend: searchBackend(engine.backend) };
+  }
+
+  function combineSmart(lexical, notes, images) {
+    const imageByNode = new Map(images.map(row => [row.id, row.image]));
+    const seen = new Set();
+    const result = [];
+    const append = row => {
+      if (!row || seen.has(row.id)) return;
+      seen.add(row.id);
+      const preview = imageByNode.get(row.id);
+      result.push(preview && !row.image ? { ...row, image: preview } : row);
+    };
+    const primary = Math.min(4, lexical.length);
+    lexical.slice(0, primary).forEach(append);
+    const rest = lexical.slice(primary).concat(notes);
+    for (let i = 0; i < Math.max(rest.length, images.length); i++) {
+      if (!lexical.length) append(images[i]);
+      append(rest[i]);
+      if (lexical.length) append(images[i]);
+    }
+    return result;
+  }
+
+  function imageProgress({ phase, completed, total, backend }) {
+    if (phase === 'loading') return 'Loading image search…';
+    const label = searchBackend(backend);
+    if (phase === 'ranking') return withBackend('Finding images…', label);
+    const count = Number.isFinite(completed) && Number.isFinite(total) ? ` ${completed.toLocaleString()}/${total.toLocaleString()}` : '';
+    return withBackend(`Indexing images${count}`, label);
+  }
+
   async function runSearch(job) {
     const { spec, controller } = job;
     const { signal } = controller;
     if (signal.aborted || job.started) return;
     job.started = true;
     const corpus = getSearchCorpus();
-    let lexical = { total: 0, results: [] };
-    try {
-      if (spec.mode === 'regex') {
-        searchStatus('Matching regular expression…');
+    const empty = { total: 0, results: [] };
+    if (spec.mode === 'regex') {
+      searchStatus('Matching regular expression…');
+      try {
         const response = await corpus.index.regex(spec, { signal, limit: corpus.records.length });
         drawSearch(job, corpus, response);
-        return;
+      } catch (error) {
+        if (!signal.aborted) drawSearch(job, corpus, empty, error.message, true);
       }
-      if (spec.mode !== 'semantic') {
-        lexical = corpus.index.query(spec, corpus.records.length);
-        if (spec.mode === 'exact' || !spec.meaning || lexical.total >= 20 || !corpus.records.length) {
-          drawSearch(job, corpus, lexical);
-          return;
-        }
-      } else if (!spec.meaning || !corpus.records.length) {
-        drawSearch(job, corpus, lexical, spec.meaning ? '' : 'Enter words to search by meaning.');
-        return;
-      }
-      const pending = lexical.total ? `${lexical.total} text ${lexical.total === 1 ? 'match' : 'matches'} · searching meaning…` : 'Searching meaning…';
-      drawSearch(job, corpus, lexical, pending);
-      const engine = await getSemantic();
-      if (signal.aborted) return;
-      const passages = searchPassages(corpus);
-      const ranked = await engine.search(spec.query, passages.entries, { signal });
-      const seen = new Set(lexical.results.map(result => result.id));
-      const related = [];
-      for (const row of ranked) {
-        const found = passages.byId.get(row.id);
-        if (!found || seen.has(found.id) || !Number.isFinite(row.score)) continue;
-        seen.add(found.id);
-        related.push({ id: found.id, preview: found.preview, score: row.score });
-        if (related.length >= (spec.mode === 'semantic' ? 60 : 18)) break;
-      }
-      const backend = engine.backend === 'webgpu' ? 'WebGPU' : 'CPU';
-      const message = related.length ? `${lexical.total ? `${lexical.total} text · ` : ''}${related.length} closest by meaning · ${backend}` : '';
-      drawSearch(job, corpus, { total: lexical.total + related.length, results: lexical.results.concat(related) }, message);
-    } catch (error) {
-      if (signal.aborted || error?.name === 'AbortError') return;
-      const message = spec.mode === 'regex' ? error.message : 'Semantic search is unavailable. Text search still works.';
-      drawSearch(job, corpus, lexical, message, true);
+      return;
     }
+
+    const categories = spec.mode === 'image-categories';
+    const imagesOnly = spec.mode === 'images' || categories;
+    const semanticOnly = spec.mode === 'semantic';
+    const lexical = imagesOnly || semanticOnly ? empty : corpus.index.query(spec, corpus.records.length);
+    const catalog = spec.meaning && (imagesOnly || spec.mode === 'any' && lexical.total < 20) ? visualCatalog(corpus) : null;
+    if (imagesOnly && spec.query.excludeId && catalog.assets.length < 2) {
+      drawSearch(job, corpus, empty, 'Add another image to find similar pictures.');
+      return;
+    }
+    const wantsImages = Boolean(catalog?.assets.length);
+    const wantsNotes = !imagesOnly && spec.meaning && corpus.records.length && (semanticOnly || lexical.total < 20);
+    if (!wantsImages && !wantsNotes) {
+      let message = '';
+      if (imagesOnly) message = !spec.meaning ? categories ? 'Enter an image category.' : 'Enter words that describe the image.' :
+        catalog.missing ? 'Open options and choose Find linked images to load the image files.' : 'Add or open images to search by what they show.';
+      if (semanticOnly && !spec.meaning) message = 'Enter words to search by meaning.';
+      drawSearch(job, corpus, lexical, message);
+      return;
+    }
+
+    let notes = [], images = [];
+    let noteStatus = wantsNotes ? 'Searching notes…' : '';
+    let visualStatus = wantsImages ? 'Loading image search…' : '';
+    let failed = false;
+    function combinedStatus() {
+      return [lexical.total ? `${lexical.total.toLocaleString()} text` : '', noteStatus, visualStatus].filter(Boolean).join(' · ');
+    }
+    function showResults() {
+      if (signal.aborted) return;
+      const results = imagesOnly ? images : combineSmart(lexical.results, notes, images);
+      drawSearch(job, corpus, { total: results.length, results }, combinedStatus(), failed && !results.length);
+    }
+    showResults();
+    const pending = [];
+    if (wantsNotes) pending.push(findNotes(corpus, spec, lexical, signal).then(result => {
+      notes = result.results;
+      noteStatus = notes.length ? withBackend(`${notes.length} closest notes`, result.backend) : '';
+      showResults();
+    }, () => {
+      if (signal.aborted) return;
+      failed = true;
+      noteStatus = 'Note search unavailable. Text search still works.';
+      showResults();
+    }));
+    if (wantsImages) {
+      const report = progress => {
+        if (job !== searchJob || signal.aborted) return;
+        visualStatus = imageProgress(progress);
+        searchStatus(combinedStatus());
+      };
+      const limit = imagesOnly ? catalog.assets.length : 3;
+      // Keep automatic visual suggestions conservative. The dedicated modes show all ranked images.
+      const minimum = imagesOnly ? -Infinity : lexical.total ? .39 : .36;
+      pending.push(findImages(catalog, spec.query, { limit, ranking: categories ? 'categories' : 'base',
+        minimum, signal, onProgress: report }).then(result => {
+        images = result.results;
+        const count = images.length.toLocaleString();
+        visualStatus = images.length ? withBackend(`${count} closest ${images.length === 1 ? 'image' : 'images'}`, result.backend) :
+          imagesOnly ? withBackend('No images ranked', result.backend) : '';
+        if (imagesOnly && result.failed) visualStatus += ` · ${result.failed.toLocaleString()} could not be read`;
+        if (imagesOnly && catalog.missing) visualStatus += ` · ${catalog.missing.toLocaleString()} missing. Use Open options to find linked images.`;
+        showResults();
+      }, () => {
+        if (signal.aborted) return;
+        failed = true;
+        visualStatus = imagesOnly ? 'Image search could not load. Try again or use Text to find image labels.' : 'Image search unavailable.';
+        showResults();
+      }));
+    }
+    await Promise.all(pending);
   }
 
   function colorValue(value) { return /^#[0-9a-f]{6}$/i.test(value || '') ? value : palette[0]; }
@@ -711,6 +901,16 @@
     contextMenu = null;
   }
 
+  function findSimilarImages(id) {
+    if (!imageData(tree.nodes.get(id)?.assetId)) return;
+    imageQueryNodeId = id;
+    $('outlineSearchMode').value = 'images';
+    $('outlineSearch').value = '';
+    showPanel('outlinePanel', 'toggleOutline', true);
+    renderOutline();
+    $('outlineSearch').focus();
+  }
+
   function openContextMenu(hit) {
     closeContextMenu();
     if (hit.id) select(hit.id, hit.kind);
@@ -727,6 +927,9 @@
     ] : hit.kind === 'edge' ? [
       ['Connection properties', showProperties], ['Delete connection', removeSelection],
     ] : [['Add node here', () => addNode(null, { x: hit.x, y: hit.y })], ['Generate from outline', () => openGenerator()]];
+    if (hit.kind === 'node' && window.LGFVisualSearch && imageData(tree.nodes.get(hit.id)?.assetId)) {
+      actions.splice(2, 0, ['Find similar images', () => findSimilarImages(hit.id)]);
+    }
     for (const [label, action] of actions) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -774,7 +977,7 @@
     canvas.setViewport({ x: camera.x + shiftX, y: camera.y + shiftY, zoom: camera.zoom });
   }
 
-  function addNode(parent = null, position = null, extra = {}) {
+  function addNode(parent = null, position = null, extra = {}, asset = null) {
     const node = makeNode(extra.label || 'New node', extra.color || parent?.color || palette[0], extra);
     if (parent) {
       const spot = layout.planInsertion(graph, parent.id, [node], []);
@@ -787,6 +990,7 @@
     }
     change(() => {
       graph.nodes.push(node);
+      if (asset) graph.assets = { ...graph.assets, [node.assetId]: asset };
       if (parent) {
         graph.edges.push({ id: uid(), from: parent.id, to: node.id, kind: 'tree', label: '', color: node.color });
         collapsed.delete(parent.id);
@@ -980,6 +1184,8 @@
 
   function installGraph(incoming, savedState) {
     graph = { ...incoming, settings: { ...defaults, ...incoming.settings }, assets: incoming.assets || {} };
+    lastVisualAssets = [];
+    imageQueryNodeId = null;
     for (const [key, maximum] of [['nodeGap', 1000], ['levelGap', 2000], ['gridSize', 1000]]) {
       const value = Number(graph.settings[key]);
       if (!Number.isFinite(value) || value <= 0 || value > maximum) graph.settings[key] = defaults[key];
@@ -1068,11 +1274,11 @@
       if (graph !== original) return;
       const assetId = uid();
       const ratio = Math.min(1, 320 / Math.max(image.naturalWidth, image.naturalHeight));
-      const node = addNode(null, null, { kind: 'image', label: file.name.replace(/\.[^.]+$/, ''), assetId, w: image.naturalWidth * ratio, h: image.naturalHeight * ratio });
-      graph.assets = { ...graph.assets, [assetId]: { dataURL, mimeType: file.type, reference: file.name } };
-      canvas.setGraph(graph);
+      const node = addNode(null, null, {
+        kind: 'image', label: file.name.replace(/\.[^.]+$/, ''), assetId,
+        w: image.naturalWidth * ratio, h: image.naturalHeight * ratio,
+      }, { dataURL, mimeType: file.type, reference: file.name });
       canvas.focus(node.id);
-      scheduleSave();
       status('Image inserted');
     } catch {
       status('Could not decode this image.');
@@ -1253,14 +1459,19 @@
   listen('generateConfirm', 'click', generateNodes);
   listen('generateCancel', 'click', () => $('generateDialog').close());
   listen('generateDialog', 'close', () => { generateSource = null; });
-  listen('outlineSearch', 'input', renderOutline);
-  listen('outlineSearchMode', 'change', renderOutline);
+  function clearImageQuery() {
+    imageQueryNodeId = null;
+    renderOutline();
+  }
+  listen('outlineSearch', 'input', clearImageQuery);
+  listen('outlineSearchMode', 'change', clearImageQuery);
+  listen('clearImageQuery', 'click', () => { clearImageQuery(); $('outlineSearch').focus(); });
   listen('outlineSearch', 'keydown', event => {
-    if (event.key === 'Escape' && event.target.value) {
+    if (event.key === 'Escape' && (event.target.value || imageQueryNodeId != null)) {
       event.preventDefault();
       event.stopPropagation();
       event.target.value = '';
-      renderOutline();
+      clearImageQuery();
       return;
     }
     if (event.key !== 'Enter' && event.key !== 'ArrowDown') return;

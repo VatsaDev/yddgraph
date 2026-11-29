@@ -114,6 +114,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .outline-search .icon { width: 15px; height: 15px; position: absolute; left: 8px; top: 8px; pointer-events: none; }
 .outline-search input { flex: 1 1 auto; width: 0; min-width: 0; border: 0; color: var(--text); background: transparent; padding: 6px 5px 6px 28px; outline: 0; font-size: .875rem; }
 .outline-search input::-webkit-search-cancel-button { cursor: pointer; }
+.clear-image-query { width: 24px; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--muted); font-size: 1rem; }
+.clear-image-query:hover { background: var(--hover); color: var(--text); }
+.clear-image-query:focus-visible { outline-offset: -2px; }
 .outline-search select {
   cursor: pointer;
   appearance: none;
@@ -187,6 +190,23 @@ button.outline-disclosure[aria-expanded="true"]::before { transform: translateY(
 .search-result:hover { background: var(--hover); }
 .search-result.active, .search-result[aria-current="true"], .search-result[aria-selected="true"] { background: var(--selected); }
 .search-result:focus-visible { outline-offset: -2px; }
+.search-result.has-image {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+.search-result-thumbnail {
+  display: block;
+  width: 56px;
+  height: 48px;
+  object-fit: contain;
+  background: var(--hover);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.search-result-copy { min-width: 0; }
+.search-result-score { display: block; margin-top: 3px; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
 .search-result-label, .search-result-path, .search-result-snippet {
   display: -webkit-box;
   -webkit-box-orient: vertical;

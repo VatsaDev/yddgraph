@@ -2,6 +2,8 @@
 
 The browser search model uses a 48-dimensional token embedding, a single four-head self-attention block, and a 32-dimensional normalized embedding for each output token. It adds learned hashed bigram and trigram vectors to the input sequence. Retrieval ranks document tokens using cosine similarity and averages the strongest document-token match for each query token. Training directly optimizes these scores with in-batch contrastive negatives.
 
+See [v7 vision search](VISION.md) for the image data, quantized TinyCLIP towers, and category reranker.
+
 ## Full-corpus training with game data
 
 `train_epochs.py` starts from the v5 browser weights and builds a deterministically shuffled schedule for each epoch. All 285,043 base pairs appear at least once in each epoch. The 8,864 fantasy and game-documentation pairs appear three times each with `--domain-repeat 3`, bringing the total to 302,771 positive draws per epoch. The three-epoch plan uses 908,313 positive draws over 28,386 optimizer steps at a batch size of up to 32. Filtered hard negatives add to those positive draws.

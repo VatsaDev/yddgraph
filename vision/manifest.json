@@ -1,0 +1,21 @@
+{
+  "schema": "yddgraph-vision-model-1",
+  "revision": "tinyclip-v1-9463a9c-image-q4-text-q8",
+  "source": "https://huggingface.co/onnx-community/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M-ONNX/tree/9463a9c508a344c837ffefe9d724f3827bf2dc79",
+  "dimensions": 512,
+  "imageSize": 224,
+  "tokenizerSha256": "6d9109cc838977f3ca94a379eec36aecc7c807e1785cd729660ca2fc0171fb35",
+  "preprocessorSha256": "5df7e578c37e907a431daf47fd592fc49fa50d23ed4c41285a0a34a58a9d2e06",
+  "image": {
+    "file": "image_q4.onnx",
+    "sha256": "a528db3c8689b47bc95785f65f7981165a427a66f55c3df7df1c723c653b15b0",
+    "quantization": "q4"
+  },
+  "text": {
+    "file": "text_q8.onnx",
+    "sha256": "965b1b82b54cd2ec7f9d085b6dfafae85e5c3067ea520e8beb0cdfb858413ec9",
+    "quantization": "q8"
+  },
+  "adapter": "vision-adapter.json",
+  "adapterSha256": "a6b9cde2060f04f6bfd2f8004d274fee7ef25ca0f497082210bbf2073a23a808"
+}

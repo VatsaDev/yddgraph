@@ -6,16 +6,17 @@
   <meta name="theme-color" content="#ffffff">
   <meta name="description" content="A local-first browser workspace for organizing and editing large graphs.">
   <title>yddgraph</title>
-  <link rel="stylesheet" href="./styles.css?v=4">
+  <link rel="stylesheet" href="./styles.css?v=7">
   <script src="./formats.js?v=3" defer></script>
   <script src="./attachments.js" defer></script>
   <script src="./bundle.js" defer></script>
   <script src="./routes.js" defer></script>
   <script src="./canvas.js?v=3" defer></script>
   <script src="./layout.js?v=3" defer></script>
-  <script src="./search.js?v=4" defer></script>
+  <script src="./search.js?v=7" defer></script>
   <script src="./search-semantic.js?v=6" defer></script>
-  <script src="./app.js?v=4" defer></script>
+  <script src="./search-vision.js?v=7" defer></script>
+  <script src="./app.js?v=7" defer></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -85,15 +86,18 @@
         <div class="outline-search" role="search" aria-label="Search graph">
           <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
           <input id="outlineSearch" type="search" aria-label="Search nodes" aria-controls="outlineTree" placeholder="Search nodes" autocomplete="off" spellcheck="false">
+          <button id="clearImageQuery" class="clear-image-query" type="button" aria-label="Clear image query" title="Clear image query" hidden>×</button>
           <select id="outlineSearchMode" aria-label="Search mode" aria-describedby="outlineSearchHelp" title="Choose how to match the query">
             <option value="any">Smart</option>
             <option value="text">Text</option>
             <option value="exact">Exact</option>
             <option value="regex">Regex</option>
             <option value="semantic">Semantic</option>
+            <option value="images">Images</option>
+            <option value="image-categories">Categories</option>
           </select>
         </div>
-        <p id="outlineSearchHelp" class="visually-hidden">Smart and Text match words across labels, notes, and branches. Exact preserves case, spacing, and punctuation. Regex accepts JavaScript patterns and flags. Smart and Semantic can search related concepts locally.</p>
+        <p id="outlineSearchHelp" class="visually-hidden">Smart searches graph text and loaded images. Semantic searches related concepts in notes. Images finds pictures from a visual description. Categories finds visual classes like sprites or clothing. Exact preserves case, spacing, and punctuation. Regex accepts JavaScript patterns and flags.</p>
         <p id="outlineSearchStatus" class="outline-search-status" role="status" hidden></p>
         <nav id="outlineTree" class="outline-tree" aria-label="Graph nodes"></nav>
       </aside>
@@ -258,7 +262,7 @@
       <div><dt>Zoom</dt><dd>Pinch or <kbd>Ctrl</kbd> + mouse wheel</dd></div>
       <div><dt>Select a box</dt><dd>On blank canvas, <kbd>Shift</kbd> + drag or double-tap, hold, and drag</dd></div>
       <div><dt>Auto fix and Auto format</dt><dd>Apply to the whole graph or the nodes in a selection box</dd></div>
-      <div><dt>Search the outline</dt><dd><kbd>/</kbd>. Choose Smart, Text, Exact, Regex, or Semantic.</dd></div>
+      <div><dt>Search the outline</dt><dd><kbd>/</kbd>. Smart includes notes and images. Choose Images to search by what a picture shows.</dd></div>
       <div><dt>Combine search terms</dt><dd><kbd>notes:weather</kbd>, <kbd>branch:Places</kbd>, quotes, <kbd>OR</kbd>, or <kbd>-exclude</kbd>.</dd></div>
       <div><dt>Undo</dt><dd><kbd>Ctrl</kbd> <kbd>Z</kbd></dd></div>
     </dl>
