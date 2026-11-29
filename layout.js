@@ -112,142 +112,303 @@
     return positions;
   }
 
-  function radialTree(tree, root, gap, levelGap) {
-    const turn = Math.PI * 2;
-    const order = [root];
-    const levels = [];
-    const ink = new Map(), padded = new Map(), branchOf = new Map();
-    for (let index = 0; index < order.length; index++) {
-      const id = order[index];
-      const level = tree.depth.get(id);
-      const { w, h } = tree.nodes.get(id);
-      (levels[level] ||= []).push(id);
-      ink.set(id, Math.hypot(w, h) / 2);
-      padded.set(id, Math.hypot(w + gap, h + gap) / 2);
-      for (const child of tree.children.get(id) || []) {
-        branchOf.set(child, id === root ? child : branchOf.get(id));
-        order.push(child);
+  function constellationHierarchy(graph) {
+    const base = hierarchy(graph);
+    if (!base.parent.size && !graph.nodes.some(node => node.kind === 'root')) return base;
+    const adjacent = new Map(graph.nodes.map(node => [node.id, []]));
+    const groups = new Map();
+    function representative(id) {
+      let root = id;
+      while (groups.has(root)) root = groups.get(root);
+      while (id !== root) {
+        const next = groups.get(id);
+        groups.set(id, root);
+        id = next;
       }
+      return root;
+    }
+    function join(from, to) {
+      const a = representative(from), b = representative(to);
+      if (a === b) return;
+      groups.set(b, a);
+      adjacent.get(from).push(to);
+      adjacent.get(to).push(from);
+    }
+    for (const [from, children] of base.children) for (const to of children) join(from, to);
+    // A real cross-link between two imported trees can position them together without changing its type or arrowheads.
+    for (const edge of graph.edges) {
+      if (adjacent.has(edge.from) && adjacent.has(edge.to)) join(edge.from, edge.to);
     }
 
-    const branches = tree.children.get(root) || [];
-    const seam = -Math.PI / 2;
-    const branchGap = branches.length > 1 ? Math.min(.1, .78 / branches.length) : 0;
-    const usable = turn - branches.length * branchGap;
-    const thickness = levels.map(ids => ids.reduce((largest, id) => Math.max(largest, ink.get(id)), 0));
-    const branchIndex = new Map(branches.map((id, index) => [id, index]));
-    const rings = levels.slice(1).map(ids => {
-      const groups = new Map();
-      for (const id of ids) {
-        const branch = branchIndex.get(branchOf.get(id));
-        if (!groups.has(branch)) groups.set(branch, []);
-        groups.get(branch).push(id);
-      }
-      return [...groups].map(([branch, ids]) => ({ branch, ids }));
-    });
-    const preferences = branches.map(() => 0);
-    for (const ring of rings) {
-      const weights = ring.map(({ ids }) => ids.reduce((total, id) => total + padded.get(id), 0));
-      const total = weights.reduce((sum, weight) => sum + weight, 0);
-      ring.forEach(({ branch }, index) => { preferences[branch] += weights[index] / total; });
-    }
-    const shares = preferences.map(value => .35 / branches.length + .65 * value / rings.length);
-    const priorShares = [0];
-    for (const share of shares) priorShares.push(priorShares.at(-1) + share);
-    const radii = [0];
-    const angles = new Map([[root, 0]]);
-    for (const [index, groups] of rings.entries()) {
-      const level = index + 1;
-      const gaps = groups.map(({ ids }) => ids.map((id, i) =>
-        i && tree.parent.get(id) !== tree.parent.get(ids[i - 1]) ? gap : 0));
-      const size = (id, radius) => 2 * Math.asin(Math.min(1, padded.get(id) / radius));
-      const measure = radius => groups.map(({ ids }, g) => ids.reduce((total, id, i) =>
-        total + size(id, radius) + gaps[g][i] / radius, 0));
-      const available = usable - .24;
-      const fits = radius => measure(radius).reduce((sum, width) => sum + width, 0) <= available;
-      const depthGap = levelGap * (1 + 3 / (level ** 1.5));
-      let low = radii[index] + thickness[index] + thickness[level] + depthGap;
-      if (level === 1 && levels[2]) {
-        const nextWidth = levels[2].reduce((total, id) => total + 2 * padded.get(id), 0);
-        low = Math.max(low, .38 * nextWidth / available);
-      }
-      let high = low;
-      while (!fits(high)) high *= 2;
-      for (let iteration = 0; iteration < 20 && high - low > .015; iteration++) {
-        const middle = (high + low) / 2;
-        if (fits(middle)) high = middle;
-        else low = middle;
-      }
-      radii[level] = high;
-
-      const widths = measure(high);
-      const spare = usable - widths.reduce((sum, width) => sum + width, 0);
-      let used = 0;
-      for (const [g, { branch, ids }] of groups.entries()) {
-        const start = seam + branchGap * (branch + .5) + spare * priorShares[branch] + used;
-        const room = spare * shares[branch];
-        const center = start + (widths[g] + room) / 2;
-        let offset = 0, next = start;
-        for (const [i, id] of ids.entries()) {
-          const width = size(id, high);
-          const earliest = next + gaps[g][i] / high + width / 2;
-          const target = level === 1 ? center : angles.get(tree.parent.get(id));
-          // Slide the ordered nodes toward their parents without spending the same gap twice.
-          offset = Math.max(offset, Math.min(room, target - earliest));
-          angles.set(id, earliest + offset);
-          next = earliest + width / 2;
+    const roots = base.roots.slice().sort((first, second) =>
+      Number(base.nodes.get(second).kind === 'root') - Number(base.nodes.get(first).kind === 'root'));
+    const edges = [];
+    const visited = new Set();
+    for (const root of roots) {
+      if (visited.has(root)) continue;
+      const queue = [root];
+      visited.add(root);
+      for (let i = 0; i < queue.length; i++) {
+        for (const child of adjacent.get(queue[i])) {
+          if (visited.has(child)) continue;
+          visited.add(child);
+          queue.push(child);
+          edges.push({ from: queue[i], to: child, kind: 'tree' });
         }
-        used += widths[g];
       }
     }
+    return hierarchy({ nodes: graph.nodes, edges });
+  }
 
-    return new Map(order.map(id => {
-      const angle = angles.get(id);
-      const radius = radii[tree.depth.get(id)];
-      const { w, h } = tree.nodes.get(id);
-      return [id, { x: radius * Math.cos(angle) - w / 2, y: radius * Math.sin(angle) - h / 2 }];
-    }));
+  const TAU = Math.PI * 2;
+
+  function variation(id, seed) {
+    let hash = seed;
+    for (const char of String(id)) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    hash ^= hash >>> 15;
+    hash = Math.imul(hash, 0x85ebca6b);
+    return ((hash ^ hash >>> 13) >>> 0) / 4294967296;
+  }
+
+  function segmentBox(from, to, padding, id) {
+    return { id, x: Math.min(from.x, to.x) - padding, y: Math.min(from.y, to.y) - padding,
+      right: Math.max(from.x, to.x) + padding, bottom: Math.max(from.y, to.y) + padding };
+  }
+
+  function segmentCrosses(from, to, box, padding) {
+    let enter = 0, exit = 1;
+    for (const [a, b, min, max] of [
+      [from.x, to.x, box.x - padding, box.right + padding],
+      [from.y, to.y, box.y - padding, box.bottom + padding],
+    ]) {
+      const shift = b - a;
+      if (Math.abs(shift) < 1e-8) {
+        if (a < min || a > max) return false;
+        continue;
+      }
+      const first = (min - a) / shift, second = (max - a) / shift;
+      enter = Math.max(enter, Math.min(first, second));
+      exit = Math.min(exit, Math.max(first, second));
+      if (enter > exit) return false;
+    }
+    return true;
+  }
+
+  function growBranch(tree, root, bearing, subtreeSizes, gap, levelGap) {
+    const boxes = new Map();
+    const placed = spatialIndex();
+    const corridors = spatialIndex();
+    const clearance = { x: gap, y: gap };
+    const corridorWidth = Math.min(14, gap / 3);
+    const pointBox = (node, point) => ({ id: node.id, x: point.x - node.w / 2, y: point.y - node.h / 2,
+      right: point.x + node.w / 2, bottom: point.y + node.h / 2 });
+    const reach = (node, dx, dy) => (node.w * Math.abs(dx) + node.h * Math.abs(dy)) / 2;
+
+    function place(id, center, from) {
+      const rect = pointBox(tree.nodes.get(id), center);
+      boxes.set(id, rect);
+      placed.add(rect);
+      if (from) corridors.add({ ...segmentBox(from, center, corridorWidth, id), from, to: center });
+    }
+
+    const origin = { x: 0, y: 0 };
+    place(root, origin);
+    const inbound = { x: -Math.cos(bearing) * 1e5, y: -Math.sin(bearing) * 1e5 };
+    corridors.add({ ...segmentBox(inbound, origin, corridorWidth, root), from: inbound, to: origin });
+    const queue = [{ id: root, center: origin, bearing }];
+    for (let index = 0; index < queue.length; index++) {
+      const { id, center, bearing: outward } = queue[index];
+      const children = tree.children.get(id) || [];
+      if (!children.length) continue;
+      const depth = tree.depth.get(id);
+      const parent = tree.nodes.get(id);
+      const heading = outward + (variation(id, 2957) - .5) * .75;
+      const fan = Math.min(4.35, 1.95 + .53 * children.length);
+      const weights = children.map(child => (1 + .34 * Math.sqrt(subtreeSizes.get(child))) *
+        (.84 + .32 * variation(child, 6047)));
+      const total = weights.reduce((sum, weight) => sum + weight, 0);
+      const density = children.reduce((sum, child) => {
+        const { w, h } = tree.nodes.get(child);
+        return sum + Math.hypot(w * .65 + gap, h + gap);
+      }, 0) / fan;
+      let angle = heading - fan / 2;
+      for (const [i, child] of children.entries()) {
+        const node = tree.nodes.get(child);
+        const width = fan * weights[i] / total;
+        const preferred = angle + width * (.30 + .40 * variation(child, 9133));
+        angle += width;
+        const familySpace = levelGap * (1 + 2.9 / ((depth + 1) ** 1.45));
+        const room = Math.sqrt(subtreeSizes.get(child)) * gap * .56;
+        const radius = Math.max(familySpace, density * .72) * (.82 + .36 * variation(child, 97)) + room;
+        const direction = variation(child, 877) < .5 ? -1 : 1;
+        let destination;
+
+        for (let step = 0; step < 22 && !destination; step++) {
+          const turnRange = Math.min(1.42, width * .36 + step * .105);
+          for (const turn of [0, .32, -.32, .65, -.65, 1, -1]) {
+            const heading = preferred + turnRange * turn * direction;
+            const dx = Math.cos(heading), dy = Math.sin(heading);
+            const length = radius + reach(parent, dx, dy) + reach(node, dx, dy) +
+              step * (Math.max(gap * .64, levelGap * .29) + step * 2);
+            const next = { x: center.x + dx * length, y: center.y + dy * length };
+            // Give the incoming line a corridor into this little system.
+            if (step < 18 && next.x * Math.cos(bearing) + next.y * Math.sin(bearing) < -Math.min(radius * .55, levelGap * 1.6)) continue;
+            const rect = pointBox(node, next);
+            if (placed.overlaps(rect, clearance).length) continue;
+            if (corridors.overlaps(rect, clearance).some(line => segmentCrosses(line.from, line.to, rect, corridorWidth))) continue;
+            const path = segmentBox(center, next, corridorWidth, child);
+            if (placed.overlaps(path, clearance).some(other => other.id !== id &&
+                segmentCrosses(center, next, other, corridorWidth))) continue;
+            destination = next;
+            break;
+          }
+        }
+
+        if (!destination) {
+          const dx = Math.cos(preferred), dy = Math.sin(preferred);
+          const length = radius + reach(parent, dx, dy) + reach(node, dx, dy);
+          const x = center.x + dx * length, y = center.y + dy * length;
+          const footprint = pointBox(node, { x, y });
+          const down = clearY([footprint], placed, 0, 0, clearance, 1);
+          const up = clearY([footprint], placed, 0, 0, clearance, -1);
+          destination = { x, y: y + (Math.abs(up) < down ? up : down) };
+        }
+
+        place(child, destination, center);
+        queue.push({ id: child, center: destination,
+          bearing: Math.atan2(destination.y - center.y, destination.x - center.x) });
+      }
+    }
+    return boxes;
+  }
+
+  function constellation(tree, root, subtreeSizes, subtreeAreas, gap, levelGap) {
+    const { w, h } = tree.nodes.get(root);
+    const rootBox = { id: root, x: -w / 2, y: -h / 2, right: w / 2, bottom: h / 2 };
+    const positions = new Map([[root, rootBox]]);
+    const children = tree.children.get(root) || [];
+    if (!children.length) return positions;
+
+    const placed = spatialIndex();
+    const spokes = [];
+    placed.add(rootBox);
+    const heading = variation(root, 2357) * TAU;
+    const weights = children.map(id => (2 + Math.sqrt(subtreeSizes.get(id)) * .46 +
+      Math.sqrt(subtreeAreas.get(id)) / 290) * (.89 + .22 * variation(id, 2671)));
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    const padding = { x: gap * 1.3, y: gap * 1.3 };
+    let sweep = heading - Math.PI;
+    const sectors = children.map((child, i) => {
+      const width = TAU * weights[i] / total;
+      const angle = sweep + width * (.40 + .20 * variation(child, 1171));
+      sweep += width;
+      return { child, width, angle };
+    }).sort((a, b) => subtreeAreas.get(b.child) - subtreeAreas.get(a.child));
+    const offsets = [0, -.12, .12, -.24, .24, -.36, .36];
+    const origin = { x: 0, y: 0 };
+    const step = Math.max(gap * 2, levelGap);
+    for (const { child, width, angle } of sectors) {
+      const dx = Math.cos(angle), dy = Math.sin(angle);
+      const branch = growBranch(tree, child, angle, subtreeSizes, gap, levelGap);
+      const leaves = [...branch.values()].filter(box => box.id !== child);
+      const footprint = [...branch.values()];
+      const half = Math.min(1.45, width * .59 + .075);
+      // Reserve room for the whole branch near the root. Descendants keep their local spacing.
+      const acrossRatio = Math.tan(half);
+      let radius = levelGap * (3.35 + .42 * variation(child, 6229)) + Math.abs(dx) * w / 2 + Math.abs(dy) * h / 2;
+      for (const box of footprint) {
+        const x = (box.x + box.right) / 2, y = (box.y + box.bottom) / 2;
+        const bw = (box.right - box.x) / 2 + gap / 2, bh = (box.bottom - box.y) / 2 + gap / 2;
+        const front = x * dx + y * dy - Math.abs(dx) * bw - Math.abs(dy) * bh;
+        const across = Math.abs(y * dx - x * dy) + Math.abs(dy) * bw + Math.abs(dx) * bh;
+        radius = Math.max(radius, across / acrossRatio * .48 - front, -front + levelGap * 2);
+      }
+      for (let attempt = 0; ; attempt++) {
+        const length = radius + Math.floor(attempt / offsets.length) * step;
+        const bearing = angle + offsets[attempt % offsets.length] * width;
+        const center = { x: Math.cos(bearing) * length, y: Math.sin(bearing) * length };
+        const boxes = footprint.map(box => translate(box, center.x, center.y));
+        if (boxes.some(box => placed.overlaps(box, padding).length ||
+            spokes.some(end => segmentCrosses(origin, end, box, gap / 3)))) continue;
+        const line = segmentBox(origin, center, gap / 2, child);
+        if (attempt < 6 * offsets.length && (placed.overlaps(line, padding).some(box =>
+          box.id !== root && segmentCrosses(origin, center, box, gap / 3)) || leaves.some(box =>
+          segmentCrosses({ x: -center.x, y: -center.y }, origin, box, gap / 3)))) {
+          // A little extra length opens the lane for separate systems when their envelopes graze.
+          continue;
+        }
+        for (const box of boxes) {
+          placed.add(box);
+          positions.set(box.id, box);
+        }
+        spokes.push(center);
+        break;
+      }
+    }
+    return positions;
   }
 
   function radialPositions(graph) {
-    const tree = hierarchy(graph);
-    const rowGap = Math.max(12, graph.settings?.nodeGap ?? 44);
+    const tree = constellationHierarchy(graph);
+    if (!tree.parent.size) return new Map();
+    const gap = Math.max(12, graph.settings?.nodeGap ?? 44);
     const levelGap = Math.max(24, graph.settings?.levelGap ?? 96);
-    const gutter = Math.max(85, levelGap * 2);
-    const measure = positions => {
-      const rect = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
-      for (const [id, { x, y }] of positions) {
-        const { w, h } = tree.nodes.get(id);
-        rect.left = Math.min(rect.left, x);
-        rect.right = Math.max(rect.right, x + w);
-        rect.top = Math.min(rect.top, y);
-        rect.bottom = Math.max(rect.bottom, y + h);
-      }
-      return rect;
-    };
-    const parts = tree.roots.map(root => {
-      const positions = radialTree(tree, root, rowGap, levelGap);
-      return { root, positions, bounds: measure(positions) };
-    }).sort((a, b) => b.positions.size - a.positions.size);
-    if (!parts.length || parts[0].positions.size === 1) return new Map();
-    const [main, ...others] = parts;
-    const root = tree.nodes.get(main.root);
-    const centerX = root.x + root.w / 2;
-    const centerY = root.y + root.h / 2;
+    const subtreeSizes = new Map();
+    const subtreeAreas = new Map();
+    for (let i = tree.order.length - 1; i >= 0; i--) {
+      const id = tree.order[i];
+      const { w, h } = tree.nodes.get(id);
+      const children = tree.children.get(id) || [];
+      subtreeSizes.set(id, children.reduce((sum, child) => sum + subtreeSizes.get(child), 1));
+      subtreeAreas.set(id, children.reduce((sum, child) => sum + subtreeAreas.get(child), (w + gap) * (h + gap)));
+    }
+    const explicit = id => Number(tree.nodes.get(id).kind === 'root' && subtreeSizes.get(id) > 1);
+    const parts = tree.roots.slice().sort((a, b) => explicit(b) - explicit(a) || subtreeSizes.get(b) - subtreeSizes.get(a));
+    const root = parts[0];
+    const central = tree.nodes.get(root);
+    const origin = { x: central.x + central.w / 2, y: central.y + central.h / 2 };
+    const core = constellation(tree, root, subtreeSizes, subtreeAreas, gap, levelGap);
+    const placed = spatialIndex();
+    const corridors = spatialIndex();
     const positions = new Map();
-    const place = (component, x, y) => {
-      for (const [id, point] of component.positions) positions.set(id, { x: x + point.x, y: y + point.y });
-    };
-    place(main, centerX, centerY);
-    const left = centerX + main.bounds.left;
-    const right = centerX + main.bounds.right;
-    let x = left, y = centerY + main.bounds.bottom + gutter, height = 0;
-    for (const part of others) {
-      const width = part.bounds.right - part.bounds.left;
-      if (x > left && x + width > right) { x = left; y += height + gutter; height = 0; }
-      place(part, x - part.bounds.left, y - part.bounds.top);
-      x += width + gutter;
-      height = Math.max(height, part.bounds.bottom - part.bounds.top);
+    const corridor = Math.min(18, gap * .45);
+    const center = box => ({ x: (box.x + box.right) / 2, y: (box.y + box.bottom) / 2 });
+    function place(boxes, x, y) {
+      for (const box of boxes.values()) {
+        const rect = translate(box, x, y);
+        placed.add(rect);
+        positions.set(rect.id, { x: rect.x, y: rect.y });
+        const parent = boxes.get(tree.parent.get(rect.id));
+        if (!parent) continue;
+        const from = center(translate(parent, x, y)), to = center(rect);
+        corridors.add({ ...segmentBox(from, to, corridor, rect.id), from, to });
+      }
+    }
+    place(core, origin.x, origin.y);
+
+    const padding = { x: gap * 2, y: gap * 2 };
+    const spread = [...core.values()].reduce((size, box) => ({
+      x: Math.max(size.x, Math.abs(box.x), Math.abs(box.right)), y: Math.max(size.y, Math.abs(box.y), Math.abs(box.bottom)),
+    }), { x: levelGap, y: levelGap });
+    const small = levelGap + gap * 2;
+    for (const id of parts.slice(1)) {
+      const boxes = constellation(tree, id, subtreeSizes, subtreeAreas, gap, levelGap);
+      const footprint = [...boxes.values()];
+      const initial = variation(id, 1419) * TAU;
+      for (let attempt = 0; ; attempt++) {
+        // Pack other components as whole groups around the main tree, using open pockets on several bearings.
+        const bearing = initial + (attempt % 16) * 2.3999632297;
+        const scale = .62 + Math.floor(attempt / 16) * .16;
+        const x = origin.x + Math.cos(bearing) * (spread.x + small) * scale;
+        const y = origin.y + Math.sin(bearing) * (spread.y + small) * scale;
+        if (footprint.some(box => {
+          const rect = translate(box, x, y);
+          return placed.overlaps(rect, padding).length ||
+            corridors.overlaps(rect, padding).some(line => segmentCrosses(line.from, line.to, rect, corridor));
+        })) continue;
+        place(boxes, x, y);
+        break;
+      }
     }
     return positions;
   }
@@ -316,8 +477,8 @@
         const nearby = keys ? new Set(wide) : all;
         if (keys) for (const key of keys) for (const candidate of tiles.get(key) || []) nearby.add(candidate);
         return Array.from(nearby).filter(candidate => candidate.id !== rect.id &&
-          candidate.x < rect.right + gap.x && candidate.right > rect.x - gap.x &&
-          candidate.y < rect.bottom + gap.y && candidate.bottom > rect.y - gap.y);
+          candidate.x < rect.right + gap.x - 1e-8 && candidate.right > rect.x - gap.x + 1e-8 &&
+          candidate.y < rect.bottom + gap.y - 1e-8 && candidate.bottom > rect.y - gap.y + 1e-8);
       },
     };
   }
@@ -488,7 +649,7 @@
     if (arrange) {
       const boxes = movable.map(node => {
         const { id, x, y, right, bottom } = bounds.get(node.id);
-        return { id, x, y, w: right - x, h: bottom - y };
+        return { id, kind: node.kind, x, y, w: right - x, h: bottom - y };
       });
       const edges = graph.edges.filter(edge => moving.has(edge.from) && moving.has(edge.to));
       positions = radialPositions({ nodes: boxes, edges, settings: graph.settings });

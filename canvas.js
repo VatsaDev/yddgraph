@@ -130,14 +130,19 @@
           { x: from.x + from.w + loop, y: from.y + from.h + loop },
           { x: from.x + from.w, y: from.y + from.h * .65 },
         ];
-      } else if (edge.kind === "tree" && start.lead && end.lead && start.horizontal === end.horizontal &&
-          start.side !== end.side && (start.horizontal ? (start.lead.x - start.x) * dx : (start.lead.y - start.y) * dy) > 0) {
-        // Round the fan along the terminal axis, whichever side of the ring it faces.
-        const along = start.horizontal ? "x" : "y";
-        const across = start.horizontal ? "y" : "x";
-        const a = end[along] - start[along], b = end[across] - start[across];
-        points = [start, { [along]: start[along] + a * .29, [across]: start[across] + b * .16 },
-          { [along]: end[along] - a * .42, [across]: end[across] }, end];
+      } else if (start.lead && end.lead) {
+        const length = Math.hypot(dx, dy) || 1;
+        const bow = Math.min(26, length * .065) * (dx * dy < 0 ? -1 : 1);
+        function handle(point, other) {
+          const control = mix(point, other, .31);
+          control.x -= dy / length * bow;
+          control.y += dx / length * bow;
+          const axis = point.horizontal ? "x" : "y";
+          const sign = Math.sign(point.lead[axis] - point[axis]);
+          if ((control[axis] - point[axis]) * sign < 2) control[axis] = point[axis] + sign * 2;
+          return control;
+        }
+        points = [start, handle(start, end), handle(end, start), end];
       } else {
         const sameAxis = start.horizontal === end.horizontal;
         const bend = sameAxis ? Math.min(shift, Math.max(2, Math.abs(start.horizontal ? dx : dy) * .49)) : shift;
@@ -186,7 +191,7 @@
     }
   }
 
-  function moveNodes(graph, deltas) {
+  function moveNodes(graph, deltas, { carryLooseEnds = false } = {}) {
     const get = deltas instanceof Map ? (id) => deltas.get(id) : (id) => Object.hasOwn(deltas, id) ? deltas[id] : undefined;
     for (const node of graph.nodes) {
       const delta = get(node.id);
@@ -195,9 +200,19 @@
       node.y += delta.y;
     }
     for (const edge of graph.edges) {
-      const startDelta = edge.from != null && get(edge.from);
-      const endDelta = edge.to != null && get(edge.to);
+      let startDelta = edge.from != null && get(edge.from);
+      let endDelta = edge.to != null && get(edge.to);
       if (!startDelta && !endDelta) continue;
+      if (carryLooseEnds && !(edge.locked ?? edge.source?.locked)) {
+        if (edge.from == null) {
+          startDelta = endDelta;
+          if (edge.freeFrom) edge.freeFrom = { x: edge.freeFrom.x + startDelta.x, y: edge.freeFrom.y + startDelta.y };
+        }
+        if (edge.to == null) {
+          endDelta = startDelta;
+          if (edge.freeTo) edge.freeTo = { x: edge.freeTo.x + endDelta.x, y: edge.freeTo.y + endDelta.y };
+        }
+      }
       shiftRoute(edge.points, startDelta || ZERO, endDelta || ZERO, true);
       shiftRoute(edge.waypoints, startDelta || ZERO, endDelta || ZERO, false);
     }
@@ -582,8 +597,8 @@
       return this.toWorld({ x: width / 2, y: height / 2 });
     }
 
-    moveNodes(deltas) {
-      moveNodes(this.graph, deltas);
+    moveNodes(deltas, options) {
+      moveNodes(this.graph, deltas, options);
       this.geometryDirty = true;
       this.draw();
     }
@@ -1419,7 +1434,7 @@
       }
 
       // This is an edge-only layer, so clearing the clearance never erases graph content.
-      const padding = .85 / this.camera.zoom;
+      const padding = Math.min(4, .85 / this.camera.zoom);
       ctx.save();
       ctx.globalCompositeOperation = "destination-out";
       ctx.fillStyle = "black";
@@ -1459,16 +1474,19 @@
       } else {
         for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
       }
-      const size = Math.max(7.5, lineWidth * 4.8);
+      const arrowLength = Math.hypot(points.at(-1).x - points[0].x, points.at(-1).y - points[0].y);
+      const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32));
       const start = style.startArrowhead, end = imported ? style.endArrowhead : "arrow";
       ctx.save();
-      ctx.globalCompositeOperation = "destination-out";
-      ctx.strokeStyle = "black";
-      ctx.lineWidth = lineWidth + 3 / zoom;
-      ctx.setLineDash([]);
-      ctx.stroke(path);
-      arrow(ctx, start, points[0], points[1], size, "black", "black", true);
-      arrow(ctx, end, points.at(-1), points.at(-2), size, "black", "black", true);
+      if (zoom >= .22) {
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.strokeStyle = "black";
+        ctx.lineWidth = lineWidth + Math.min(8, 1.7 / zoom);
+        ctx.setLineDash([]);
+        ctx.stroke(path);
+        arrow(ctx, start, points[0], points[1], size, "black", "black", true);
+        arrow(ctx, end, points.at(-1), points.at(-2), size, "black", "black", true);
+      }
       ctx.globalCompositeOperation = "source-over";
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;

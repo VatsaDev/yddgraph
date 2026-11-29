@@ -158,7 +158,8 @@
   function sideBetween(entry, target) {
     const { center: origin } = entry;
     const dx = target.x - origin.x, dy = target.y - origin.y;
-    if (Math.abs(dx) >= Math.abs(dy) * .83) return dx < 0 ? "left" : "right";
+    const { left, right, top, bottom } = entry.bounds;
+    if (Math.abs(dx) * (bottom - top) >= Math.abs(dy) * (right - left)) return dx < 0 ? "left" : "right";
     return dy < 0 ? "top" : "bottom";
   }
 
@@ -219,12 +220,20 @@
         String(a.edge.id).localeCompare(String(b.edge.id)));
       const rect = entry.bounds;
       const span = horizontal(side) ? rect.bottom - rect.top : rect.right - rect.left;
-      const separation = Math.min(16, (span - Math.min(12, span * .18)) / Math.max(1, group.length - 1));
-      group.forEach(({ edge, role, explicit }, rank) => {
+      const margin = Math.min(5, span * .09);
+      const separation = Math.min(13, (span - 2 * margin) / Math.max(1, group.length - 1));
+      let previous = margin - separation;
+      group.forEach(({ edge, role, explicit, target }, rank) => {
         const offset = rank - (group.length - 1) / 2;
-        const point = borderPoint(rect, side, .5 + offset * separation / Math.max(1, span));
+        const otherAxis = horizontal(side) ? "x" : "y";
+        const advance = target[otherAxis] - entry.center[otherAxis];
+        const fraction = advance ? Math.abs((rect[side] - entry.center[otherAxis]) / advance) : 0;
+        const ideal = span / 2 + (target[axis] - entry.center[axis]) * fraction;
+        previous = clamp(ideal, previous + separation, span - margin - (group.length - rank - 1) * separation);
+        const point = borderPoint(rect, side, previous / span);
         const laneOffset = rank * Math.min(2.7, 24 / Math.max(1, group.length - 1));
         const port = { ...point, horizontal: horizontal(side), side, laneOffset,
+          fanOffset: offset * Math.min(.055, .46 / Math.max(1, group.length - 1)),
           lead: outward(point, side, 9 + Math.min(24, Math.abs(offset) * 3)) };
         if (!ports.has(edge.id)) ports.set(edge.id, {});
         const assigned = ports.get(edge.id);
@@ -370,7 +379,9 @@
       add(inside(point, rect) ? borderPoint(rect, side, ratio) : point, side, port?.lead);
       return { primary: options[0], expand() {
         for (const alternate of [side, ...sidesteps.filter((item) => item !== side)]) {
-          for (const offset of [.5, .14, .86]) add(borderPoint(rect, alternate, offset), alternate);
+          for (const offset of [.5, .14, .86]) {
+            add(borderPoint(rect, alternate, clamp(offset + (port?.fanOffset || 0), .04, .96)), alternate);
+          }
         }
         return options;
       } };
@@ -385,7 +396,15 @@
       const fallback = () => ({ points, curve, clips: avoidanceClips(edge, points, curve) });
 
       function result(start, end, path) {
-        const points = simplify([start.point, ...path, end.point]);
+        // Grid routes find safe corridors. Skip intermediate corners where a diagonal is clear.
+        const tightened = [path[0]];
+        for (let i = 0; i < path.length - 1;) {
+          let next = path.length - 1;
+          while (next > i + 1 && blocked(path[i], path[next])) next--;
+          tightened.push(path[next]);
+          i = next;
+        }
+        const points = simplify([start.point, ...tightened, end.point]);
         const rounded = points.length > 2 && [.46, .24, .12, .05]
           .find((corner) => !routeHits(tree, edge, points, false, () => true, corner));
         return { points, curve: false, rounded: rounded || 0 };
@@ -414,6 +433,41 @@
         return path ? result(start, end, path) : null;
       }
 
+      function smoothDetour(start, end) {
+        const a = start.point, b = end.point;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const length = Math.hypot(dx, dy);
+        if (length < EPS) return null;
+        const x = -dy / length, y = dx / length;
+        for (const offset of [14, -14, 30, -30, 58, -58, 100, -100, 164, -164, 252, -252]) {
+          const bend = Math.min(Math.abs(offset), length * .32) * Math.sign(offset);
+          const first = mix(start.lead, end.lead, .28);
+          const last = mix(start.lead, end.lead, .72);
+          const points = [a, { x: first.x + x * bend, y: first.y + y * bend },
+            { x: last.x + x * bend, y: last.y + y * bend }, b];
+          if (!routeHits(tree, edge, points, true, () => true)) return { points, curve: true };
+        }
+        return null;
+      }
+
+      function angledDetour(start, end) {
+        const a = start.lead, b = end.lead;
+        const candidates = [];
+        for (const { bounds: box } of collect(bounds([a, b], laneGap))) {
+          if (!crosses(a, b, box)) continue;
+          for (const x of [box.left - laneGap, box.right + laneGap]) {
+            for (const y of [box.top - laneGap, box.bottom + laneGap]) candidates.push({ x, y });
+          }
+        }
+        const length = p => Math.hypot(p.x - a.x, p.y - a.y) + Math.hypot(p.x - b.x, p.y - b.y);
+        candidates.sort((first, last) => length(first) - length(last));
+        const corner = candidates.find(point => !blocked(a, point) && !blocked(point, b));
+        return corner ? result(start, end, [a, corner, b]) : null;
+      }
+
+      const nearby = (start, end) => (curve && (smoothDetour(start, end) || angledDetour(start, end))) ||
+        shortcut(start, end);
+
       function detour(start, end, depth) {
         const a = start.lead, b = end.lead;
         const local = depth < 2 ? collect(bounds([a, b], Math.max(110, Math.min(1100, distance(a, b) * (.23 + depth * .36))))) : entries;
@@ -422,22 +476,23 @@
       }
 
       if (sourceOptions.primary && targetOptions.primary) {
-        const primary = shortcut(sourceOptions.primary, targetOptions.primary) || detour(sourceOptions.primary, targetOptions.primary, 0);
+        const start = sourceOptions.primary, end = targetOptions.primary;
+        const primary = nearby(start, end) || detour(start, end, 0);
         if (primary) return primary;
       }
       const starts = sourceOptions.expand(), ends = targetOptions.expand();
       if (!starts.length || !ends.length) return fallback();
       const start = starts[0], end = ends[0];
       if (!sourceOptions.primary || !targetOptions.primary) {
-        const exposed = shortcut(start, end) || detour(start, end, 0);
+        const exposed = nearby(start, end) || detour(start, end, 0);
         if (exposed) return exposed;
       }
       for (const alternative of starts.slice(1)) {
-        const path = shortcut(alternative, end);
+        const path = nearby(alternative, end);
         if (path) return path;
       }
       for (const alternative of ends.slice(1)) {
-        const path = shortcut(start, alternative);
+        const path = nearby(start, alternative);
         if (path) return path;
       }
       for (const source of starts.slice(1, 6)) {

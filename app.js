@@ -1280,18 +1280,32 @@
     }, kind === 'node' ? 'Node deleted' : 'Connection deleted');
   }
 
+  const hasEdgeRoute = edge => edge.points?.length || edge.waypoints?.length || Object.keys(edge.anchors || {}).length;
+  const editableEdge = edge => !(edge.locked ?? edge.source?.locked);
+
+  function resetEdgeRoute(edge) {
+    if (!edge.from && edge.points?.length) edge.freeFrom = edge.points[0];
+    if (!edge.to && edge.points?.length) edge.freeTo = edge.points.at(-1);
+    delete edge.points;
+    delete edge.waypoints;
+    delete edge.anchors;
+  }
+
   function applyLayout(settings) {
     const scope = boxedNodes.size ? boxedNodes : null;
     const requested = settings ? { ...graph, settings: { ...graph.settings, ...settings } } : graph;
     const deltas = layout.formatNodes(requested, scope);
+    const rebuild = graph.edges.filter(edge => edge.source?.type === 'arrow' && edge.from && edge.to &&
+      (!scope || scope.has(edge.from) && scope.has(edge.to)) && editableEdge(edge) && hasEdgeRoute(edge));
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
-    if (!deltas.size && !changedSettings) {
+    if (!deltas.size && !changedSettings && !rebuild.length) {
       status(scope ? 'The selected boxes are already spaced' : 'No layout changes needed');
       return;
     }
     change(() => {
       if (changedSettings) Object.assign(graph.settings, settings);
-      canvas.moveNodes(deltas);
+      for (const edge of rebuild) resetEdgeRoute(edge);
+      canvas.moveNodes(deltas, { carryLooseEnds: true });
     }, scope ? `Formatted ${scope.size.toLocaleString()} selected ${scope.size === 1 ? 'box' : 'boxes'}` : 'Formatted the graph');
     if (!scope && deltas.size) {
       const hidden = wantedHidden();
@@ -1314,8 +1328,7 @@
       (!edge.from || scope.has(edge.from)) && (!edge.to || scope.has(edge.to)));
     const arrange = projected.edges.some(edge => edge.kind === 'tree' && edge.from && edge.to && withinScope(edge));
     const deltas = layout.formatNodes(projected, scope, arrange);
-    const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && !(edge.locked ?? edge.source?.locked) &&
-      (edge.points?.length || edge.waypoints?.length || Object.keys(edge.anchors || {}).length)).map(edge => edge.id));
+    const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && editableEdge(edge) && hasEdgeRoute(edge)).map(edge => edge.id));
     if (!fixes.length && !deltas.size && !rebuild.size && !inferred.size) {
       status(scope ? 'No fixes needed in the selection' : 'No graph fixes needed');
       return;
@@ -1324,14 +1337,9 @@
       attachments.apply(fixes);
       for (const edge of graph.edges) {
         if (inferred.has(edge.id)) edge.kind = 'tree';
-        if (!rebuild.has(edge.id)) continue;
-        if (!edge.from && edge.points?.length) edge.freeFrom = edge.points[0];
-        if (!edge.to && edge.points?.length) edge.freeTo = edge.points.at(-1);
-        delete edge.points;
-        delete edge.waypoints;
-        delete edge.anchors;
+        if (rebuild.has(edge.id)) resetEdgeRoute(edge);
       }
-      canvas.moveNodes(deltas);
+      canvas.moveNodes(deltas, { carryLooseEnds: true });
     }, `Auto fix ${scope ? 'selection' : 'graph'} · ${deltas.size.toLocaleString()} boxes moved · ${rebuild.size.toLocaleString()} routes rebuilt` +
       (fixes.length ? ` · ${fixes.length.toLocaleString()} arrow ends repaired` : ''));
     if (!scope && deltas.size) {
