@@ -5,6 +5,7 @@
   const format = window.LGFFormats;
   const bundles = window.LGFBundles;
   const layout = window.LGFLayout;
+  const attachments = window.LGFAttachments;
   const defaults = { nodeGap: 39, levelGap: 84, gridSize: 16, snap: true, autoSpace: true };
   const palette = ['#a78bfa', '#59cec8', '#f5b76b', '#a6a2fb', '#72bae9', '#ef8ab6'];
   const historyLimit = 70;
@@ -15,12 +16,14 @@
   const setValue = (id, value) => { if ($(id) && document.activeElement !== $(id)) $(id).value = value ?? ''; };
   const hide = (id, hidden) => { if ($(id)) $(id).hidden = hidden; };
   const listen = (id, name, callback) => { $(id)?.addEventListener(name, callback); };
+  const editorMeasure = document.createElement('canvas').getContext('2d');
 
   const blankGraph = () => ({ title: 'Untitled graph', nodes: [], edges: [], settings: { ...defaults }, assets: {} });
 
   let graph = blankGraph();
   let tree = layout.hierarchy(graph);
   let selection = { id: null, kind: 'node' };
+  let boxedNodes = new Set();
   let tool = 'select';
   let collapsed = new Set();
   let outlineFolded = new Set();
@@ -41,6 +44,7 @@
 
   const canvas = new window.LGFCanvas($('graphCanvas'), {
     onSelect: (id, kind) => select(id, kind),
+    onMarquee: selectBox,
     onEdit: id => editNode(id),
     onCreate: position => addNode(null, position),
     onConnect: ({ from, to }) => addConnection(from, to),
@@ -70,7 +74,7 @@
   function snapshot() {
     return {
       graph: { ...graph, viewport: canvas.getViewport(), nodes: clone(graph.nodes), edges: clone(graph.edges), settings: { ...graph.settings }, assets: { ...graph.assets } },
-      selection: { ...selection }, collapsed: Array.from(collapsed),
+      selection: { ...selection }, boxedNodes: Array.from(boxedNodes), collapsed: Array.from(collapsed),
     };
   }
 
@@ -84,6 +88,7 @@
   function restore(state) {
     graph = state.graph;
     selection = state.selection;
+    boxedNodes = new Set(state.boxedNodes || []);
     collapsed = new Set(state.collapsed);
     outlineFolded = new Set();
     canvas.setGraph(graph, { viewport: graph.viewport });
@@ -188,9 +193,12 @@
     tree = layout.hierarchy(graph);
     if (selection.kind === 'node' && !tree.nodes.has(selection.id)) selection.id = null;
     if (selection.kind === 'edge' && !graph.edges.some(edge => edge.id === selection.id)) selection.id = null;
+    const hidden = wantedHidden();
+    for (const id of boxedNodes) if (!tree.nodes.has(id) || hidden.has(id)) boxedNodes.delete(id);
     canvas.setGraph(graph);
     canvas.setSelection(selection.id, selection.kind);
-    if (canvas.setHidden) canvas.setHidden(wantedHidden());
+    canvas.setGroupSelection(boxedNodes);
+    if (canvas.setHidden) canvas.setHidden(hidden);
     else canvas.setCollapsed(collapsed);
     positionHoverChild();
     renderOutline();
@@ -209,11 +217,25 @@
 
   function select(id, kind = 'node', focus = false) {
     if (inlineEdit && (kind !== 'node' || id !== inlineEdit.node.id)) finishInlineEdit();
+    boxedNodes.clear();
     selection = { id, kind };
     canvas.setSelection(id, kind);
+    canvas.setGroupSelection(boxedNodes);
     if (id && focus) canvas.focus(id);
     markOutlineSelection();
     renderProperties();
+  }
+
+  function selectBox(ids) {
+    finishInlineEdit();
+    boxedNodes = new Set(ids.filter(id => tree.nodes.has(id)));
+    selection = { id: null, kind: 'node' };
+    canvas.setSelection(null);
+    canvas.setGroupSelection(boxedNodes);
+    markOutlineSelection();
+    renderProperties();
+    const count = boxedNodes.size;
+    status(count ? `Selected ${count.toLocaleString()} ${count === 1 ? 'box' : 'boxes'}` : 'Selection cleared');
   }
 
   function revealNode(id) {
@@ -245,15 +267,13 @@
   }
 
   function markOutlineSelection() {
-    const container = $('outlineTree');
-    if (!container) return;
-    const previous = container.querySelector('.outline-row.active');
-    const current = selection.kind === 'node' && selection.id != null ? outlineRows.get(selection.id) : null;
-    if (previous === current) return;
-    previous?.classList.remove('active');
-    previous?.querySelector('.outline-label')?.removeAttribute('aria-current');
-    current?.classList.add('active');
-    current?.querySelector('.outline-label')?.setAttribute('aria-current', 'true');
+    const current = selection.kind === 'node' ? selection.id : null;
+    for (const [id, row] of outlineRows) {
+      row.classList.toggle('active', id === current || boxedNodes.has(id));
+      const label = row.lastElementChild;
+      if (id === current) label.setAttribute('aria-current', 'true');
+      else if (label.hasAttribute('aria-current')) label.removeAttribute('aria-current');
+    }
   }
 
   const outlineRows = new Map();
@@ -283,7 +303,7 @@
       outlineRows.set(id, row);
       row.style.setProperty('--depth', query ? 0 : Math.min(12, tree.depth.get(id)));
       const isActive = selection.kind === 'node' && selection.id === id;
-      if (isActive) row.classList.add('active');
+      if (isActive || boxedNodes.has(id)) row.classList.add('active');
 
       const disclosure = document.createElement(tree.children.has(id) ? 'button' : 'span');
       disclosure.className = 'outline-disclosure';
@@ -333,6 +353,11 @@
     hide('nodeProperties', !node);
     hide('edgeProperties', !edge);
     hide('emptyProperties', !!(node || edge));
+    const emptyHint = $('emptyProperties').querySelector('p');
+    const count = boxedNodes.size;
+    emptyHint.textContent = count ? `${count.toLocaleString()} ${count === 1 ? 'box' : 'boxes'} selected. Auto fix and Auto format apply here.` : 'Select a node or connection to edit it.';
+    $('autoFixButton').title = count ? 'Repair arrow ends at the selected boxes' : 'Repair loose arrow ends throughout the graph';
+    $('layoutButton').title = count ? 'Arrange the selected boxes' : 'Arrange the whole graph';
     if (node) {
       setValue('nodeLabel', node.label);
       setValue('nodeBody', node.body);
@@ -413,6 +438,7 @@
     inlineEdit = { input, node };
     canvas.setEditingNode(node.id);
     placeInlineEditor(canvas.getViewport());
+    input.addEventListener('input', () => placeInlineEditor(canvas.getViewport()));
     input.addEventListener('wheel', event => canvas.wheel(event), { passive: false });
     input.addEventListener('blur', () => finishInlineEdit());
     input.addEventListener('keydown', event => {
@@ -429,17 +455,27 @@
   function placeInlineEditor({ x, y, zoom }) {
     const { input, node } = inlineEdit;
     const stage = $('stage');
-    const width = Math.min(stage.clientWidth - 16, Math.max(132, Math.min(440, node.w * zoom)));
-    const left = x + (node.x + node.w / 2) * zoom - width / 2;
-    const top = y + (node.y + node.h / 2) * zoom;
-    const editorLeft = Math.max(8, Math.min(stage.clientWidth - width - 8, left));
-    const stageLeft = stage.getBoundingClientRect().left;
+    const textOnly = node.source && node.kind === 'text';
+    const nativeFont = Number(node.textStyle?.fontSize || node.style?.fontSize) || (node.kind === 'root' ? 16 : 14);
+    const fontSize = Math.max(11, Math.min(18, nativeFont * zoom));
+    editorMeasure.font = `${fontSize}px system-ui, sans-serif`;
+    const measured = editorMeasure.measureText(input.value || input.placeholder).width;
+    const maxWidth = Math.min(Math.max(56, stage.clientWidth - 12), Math.max(80, Math.min(220, node.w * zoom)));
+    const width = Math.min(maxWidth, Math.max(48, Math.ceil(measured) + 12));
+    const inset = textOnly ? 0 : Math.min(12, node.w * .15);
+    const center = node.body && textOnly ? Math.min(node.h / 2, nativeFont * .6) : node.body ? node.h / 2 - 8 : node.h / 2;
+    const left = x + (node.x + inset) * zoom - 4;
+    const top = y + (node.y + center) * zoom;
+    const editorLeft = Math.max(6, Math.min(stage.clientWidth - width - 6, left));
+    const stageBounds = stage.getBoundingClientRect();
     const toolbar = stage.querySelector('.tools').getBoundingClientRect();
-    const coversToolbar = editorLeft + stageLeft < toolbar.right && editorLeft + stageLeft + width > toolbar.left;
-    const minimumTop = coversToolbar ? toolbar.bottom - stage.getBoundingClientRect().top + 19 : 20;
+    const coversToolbar = editorLeft + stageBounds.left < toolbar.right && editorLeft + stageBounds.left + width > toolbar.left;
+    const halfHeight = Math.ceil(fontSize * .58 + 3);
+    const minimumTop = coversToolbar ? toolbar.bottom - stageBounds.top + halfHeight : halfHeight + 4;
+    input.style.fontSize = `${fontSize}px`;
     input.style.width = `${width}px`;
     input.style.left = `${editorLeft}px`;
-    input.style.top = `${Math.max(minimumTop, Math.min(stage.clientHeight - 25, top))}px`;
+    input.style.top = `${Math.max(minimumTop, Math.min(stage.clientHeight - halfHeight - 4, top))}px`;
   }
 
   function finishInlineEdit(cancel = false) {
@@ -540,6 +576,7 @@
         outlineFolded.delete(parent.id);
       }
       if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [node.id]));
+      boxedNodes.clear();
       selection = { id: node.id, kind: 'node' };
     }, parent ? 'Child added' : 'Node added');
     setTool('select');
@@ -560,6 +597,7 @@
     const edge = { id: uid(), from, to, label: '', kind, color: tree.nodes.get(to).color || palette[0] };
     change(() => {
       graph.edges.push(edge);
+      boxedNodes.clear();
       selection = { id: edge.id, kind: 'edge' };
     }, kind === 'tree' ? 'Child connection added' : 'Cross-link added');
     setTool('select');
@@ -580,21 +618,32 @@
   }
 
   function applyLayout(settings) {
-    if (!graph.nodes.length && !settings) return;
+    const scope = boxedNodes.size ? boxedNodes : null;
+    const requested = settings ? { ...graph, settings: { ...graph.settings, ...settings } } : graph;
+    const deltas = layout.formatNodes(requested, scope);
+    const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
+    if (!deltas.size && !changedSettings) {
+      status(scope ? 'The selected boxes are already spaced' : 'No layout changes needed');
+      return;
+    }
     change(() => {
-      if (settings) Object.assign(graph.settings, settings);
-      let left = Infinity;
-      let top = Infinity;
-      for (const node of graph.nodes) { left = Math.min(left, node.x); top = Math.min(top, node.y); }
-      const positions = layout.branchPositions(graph, left, top);
-      const deltas = new Map(graph.nodes.map(node => {
-        const position = positions.get(node.id);
-        return [node.id, { x: position.x - node.x, y: position.y - node.y }];
-      }));
+      if (changedSettings) Object.assign(graph.settings, settings);
       canvas.moveNodes(deltas);
-    }, 'Tree spacing applied');
-    const hidden = wantedHidden();
-    canvas.fit(graph.nodes.filter(node => !hidden.has(node.id)));
+    }, scope ? `Formatted ${scope.size.toLocaleString()} selected ${scope.size === 1 ? 'box' : 'boxes'}` : 'Formatted the graph');
+    if (!scope && deltas.size) {
+      const hidden = wantedHidden();
+      canvas.fit(graph.nodes.filter(node => !hidden.has(node.id)));
+    }
+  }
+
+  function autoFixAttachments() {
+    const scope = boxedNodes.size ? boxedNodes : null;
+    const fixes = attachments.plan(graph, scope);
+    if (!fixes.length) {
+      status(scope ? 'No clear arrow fixes at the selected boxes' : 'No clear arrow fixes found');
+      return;
+    }
+    change(() => attachments.apply(fixes), `Fixed ${fixes.length.toLocaleString()} arrow ${fixes.length === 1 ? 'end' : 'ends'}${scope ? ' at the selected boxes' : ''}`);
   }
 
   const bulletPattern = /^(\s*)(?:[-*+]|\d+[.)])\s+(\S.*)$/;
@@ -705,6 +754,7 @@
         sourceNode[field] = `${value.slice(0, start)}${value.slice(end)}`.trim() || (field === 'label' ? 'List' : '');
       }
       if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, nodes.map(node => node.id)));
+      boxedNodes.clear();
       selection = { id: nodes[0].id, kind: 'node' };
     }, `Created ${nodes.length.toLocaleString()} ${nodes.length === 1 ? 'node' : 'nodes'}`);
     $('generateDialog').close();
@@ -724,6 +774,7 @@
       for (const id of tree.order) if (tree.depth.get(id) >= 1 && tree.children.has(id)) outlineFolded.add(id);
     }
     selection = { id: tree.roots[0] || null, kind: 'node' };
+    boxedNodes.clear();
     if ($('outlineSearch')) $('outlineSearch').value = '';
     canvas.setGraph(graph, { viewport: graph.viewport });
     refresh();
@@ -956,7 +1007,7 @@
     menu('spacingMenu', 'spacingButton', false);
   });
   listen('repairButton', 'click', () => {
-    const deltas = layout.repairSpacing(graph);
+    const deltas = boxedNodes.size ? layout.formatNodes(graph, boxedNodes, false) : layout.repairSpacing(graph);
     if (deltas.size) change(() => canvas.moveNodes(deltas), `Repositioned ${deltas.size.toLocaleString()} ${deltas.size === 1 ? 'node' : 'nodes'}`);
     else status('No crowded nodes found');
     menu('spacingMenu', 'spacingButton', false);
@@ -978,6 +1029,7 @@
   listen('undoButton', 'click', undo);
   listen('redoButton', 'click', redo);
   listen('layoutButton', 'click', () => applyLayout());
+  listen('autoFixButton', 'click', autoFixAttachments);
   listen('generateButton', 'click', () => openGenerator());
   listen('splitButton', 'click', convertList);
   listen('outlineInput', 'input', updateGenerator);
@@ -1059,6 +1111,7 @@
       for (const id of ['openOptions', 'canvasOptions']) if ($(id)) $(id).open = false;
       closeContextMenu();
       setTool('select');
+      if (boxedNodes.size) selectBox([]);
       return;
     }
     if ($('helpDialog')?.open || $('generateDialog')?.open) return;

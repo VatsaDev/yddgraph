@@ -6,13 +6,14 @@
   <meta name="theme-color" content="#ffffff">
   <meta name="description" content="A local-first browser workspace for organizing and editing large graphs.">
   <title>yddgraph</title>
-  <link rel="stylesheet" href="./styles.css?v=2">
-  <script src="./formats.js" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=3">
+  <script src="./formats.js?v=3" defer></script>
+  <script src="./attachments.js" defer></script>
   <script src="./bundle.js" defer></script>
   <script src="./routes.js" defer></script>
-  <script src="./canvas.js?v=2" defer></script>
-  <script src="./layout.js?v=2" defer></script>
-  <script src="./app.js?v=2" defer></script>
+  <script src="./canvas.js?v=3" defer></script>
+  <script src="./layout.js?v=3" defer></script>
+  <script src="./app.js?v=3" defer></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -30,6 +31,7 @@
       <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 13 4 8l5-5M4 8h10a6 6 0 0 1 0 12h-2"/></symbol>
       <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 13 5-5-5-5m5 5H10a6 6 0 0 0 0 12h2"/></symbol>
       <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3" y="9" width="6" height="6" rx="1.25"/><rect x="16" y="3" width="5" height="5" rx="1.25"/><rect x="16" y="16" width="5" height="5" rx="1.25"/><path d="M9 12h3m4-6h-2a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+      <symbol id="i-fix" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
       <symbol id="i-spacing" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></symbol>
       <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
       <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9.5a3 3 0 1 1 4.2 2.8c-.9.4-1.2.7-1.2 1.7m0 3h.01"/></symbol>
@@ -110,7 +112,8 @@
               <button id="generateButton" class="menu-item" type="button"><svg class="icon"><use href="#i-list"/></svg>Generate from list</button>
               <button id="insertImageButton" class="menu-item" type="button"><svg class="icon"><use href="#i-image"/></svg>Insert image</button>
               <div class="menu-divider"></div>
-              <button id="layoutButton" class="menu-item" type="button"><svg class="icon"><use href="#i-layout"/></svg>Lay out tree</button>
+              <button id="autoFixButton" class="menu-item" type="button" title="Fix overlaps in the box selection or across the whole graph"><svg class="icon"><use href="#i-fix"/></svg>Auto fix</button>
+              <button id="layoutButton" class="menu-item" type="button" title="Format the box selection or the whole graph"><svg class="icon"><use href="#i-layout"/></svg>Auto format</button>
               <button id="spacingButton" class="menu-item" type="button" aria-expanded="false" aria-controls="spacingMenu"><svg class="icon"><use href="#i-spacing"/></svg>Spacing<svg class="icon chevron"><use href="#i-chevron"/></svg></button>
               <div id="spacingMenu" class="spacing-menu" hidden>
                 <div class="spacing-fields">
@@ -241,7 +244,10 @@
       <div><dt>Add a labeled node</dt><dd><kbd>N</kbd> or double-click the canvas</dd></div>
       <div><dt>Connect nodes</dt><dd><kbd>C</kbd> or drag a node handle</dd></div>
       <div><dt>Move a line</dt><dd>Select it and drag a control point</dd></div>
-      <div><dt>Pan the canvas</dt><dd>Hold <kbd>Space</kbd> and drag</dd></div>
+      <div><dt>Pan the canvas</dt><dd>Two-finger scroll or <kbd>Space</kbd> + drag</dd></div>
+      <div><dt>Zoom</dt><dd>Pinch or <kbd>Ctrl</kbd> + mouse wheel</dd></div>
+      <div><dt>Select a box</dt><dd>On blank canvas, <kbd>Shift</kbd> + drag or double-tap, hold, and drag</dd></div>
+      <div><dt>Auto fix and Auto format</dt><dd>Apply to the whole graph or the nodes in a selection box</dd></div>
       <div><dt>Search the outline</dt><dd><kbd>/</kbd></dd></div>
       <div><dt>Undo</dt><dd><kbd>Ctrl</kbd> <kbd>Z</kbd></dd></div>
     </dl>

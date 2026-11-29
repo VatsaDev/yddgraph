@@ -267,57 +267,6 @@
     }));
   }
 
-  function endpointMatcher(nodes) {
-    const tile = 256;
-    const tolerance = 32;
-    const cells = new Map();
-    const large = [];
-    for (const node of nodes) {
-      if (['frame', 'magicframe', 'freedraw'].includes(node.kind)) continue;
-      const angle = number(node.style?.angle);
-      const cx = node.x + node.w / 2;
-      const cy = node.y + node.h / 2;
-      const hw = (Math.abs(Math.cos(angle)) * node.w + Math.abs(Math.sin(angle)) * node.h) / 2;
-      const hh = (Math.abs(Math.sin(angle)) * node.w + Math.abs(Math.cos(angle)) * node.h) / 2;
-      const left = Math.floor((cx - hw - tolerance) / tile);
-      const right = Math.floor((cx + hw + tolerance) / tile);
-      const top = Math.floor((cy - hh - tolerance) / tile);
-      const bottom = Math.floor((cy + hh + tolerance) / tile);
-      if ((right - left + 1) * (bottom - top + 1) > 100) {
-        large.push(node);
-        continue;
-      }
-      for (let x = left; x <= right; x += 1) {
-        for (let y = top; y <= bottom; y += 1) {
-          const key = `${x},${y}`;
-          if (!cells.has(key)) cells.set(key, []);
-          cells.get(key).push(node);
-        }
-      }
-    }
-    return (point, excluded) => {
-      const candidates = cells.get(`${Math.floor(point.x / tile)},${Math.floor(point.y / tile)}`) || [];
-      let best = null;
-      let bestScore = Infinity;
-      for (const node of candidates.concat(large)) {
-        if (node.id === excluded) continue;
-        const angle = number(node.style?.angle);
-        const dx = point.x - (node.x + node.w / 2);
-        const dy = point.y - (node.y + node.h / 2);
-        const x = Math.abs(dx * Math.cos(angle) + dy * Math.sin(angle)) - node.w / 2;
-        const y = Math.abs(dy * Math.cos(angle) - dx * Math.sin(angle)) - node.h / 2;
-        const distance = Math.hypot(Math.max(x, 0), Math.max(y, 0));
-        if (distance > tolerance) continue;
-        const score = distance + Math.log1p(node.w * node.h) * 0.125;
-        if (score < bestScore) {
-          best = node;
-          bestScore = score;
-        }
-      }
-      return best;
-    };
-  }
-
   function chooseTreeEdges(edges, isCandidate) {
     const parents = new Set();
     const components = new Map();
@@ -399,17 +348,20 @@
       });
     }
     const nodeMap = new Map(nodes.map((node) => [node.id, node]));
-    const nearest = endpointMatcher(nodes);
+    const ownerByLabel = new Map([...labels].map(([owner, label]) => [String(label.id), String(owner)]));
+    const boundNode = (binding) => {
+      if (binding?.elementId == null) return null;
+      const id = String(binding.elementId);
+      return nodeMap.get(id) || nodeMap.get(ownerByLabel.get(id));
+    };
     for (const [z, element] of elements.entries()) {
       if (!['line', 'arrow'].includes(element.type)) continue;
       const points = absolutePath(element);
       const first = points[0];
       const last = points.at(-1);
-      const explicitFrom = nodeMap.get(element.startBinding?.elementId);
-      const explicitTo = nodeMap.get(element.endBinding?.elementId);
+      const from = boundNode(element.startBinding);
+      const to = boundNode(element.endBinding);
       const infer = element.type === 'arrow';
-      const from = explicitFrom || (infer ? nearest(first, explicitTo?.id) : null);
-      const to = explicitTo || (infer ? nearest(last, from?.id) : null);
       const text = labels.get(element.id);
       const anchors = {};
       if (from) anchors.from = { x: first.x - from.x, y: first.y - from.y };
@@ -423,6 +375,10 @@
         ...(element.locked ? { locked: true } : {}),
         source: element,
       });
+    }
+    if (root.LGFAttachments) {
+      const arrows = edges.filter(edge => edge.source.type === 'arrow');
+      root.LGFAttachments.apply(root.LGFAttachments.plan({ nodes, edges: arrows }, null, { includeBound: false }));
     }
     chooseTreeEdges(edges, (edge) => edge.source.type === 'arrow');
     const sourceState = object(scene.appState);

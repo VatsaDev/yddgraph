@@ -6,6 +6,7 @@
   const LIGHT_ACCENT = "#b7a7fa";
   const MIN = .0001;
   const MAX = 5;
+  const DOUBLE_TAP_DELAY = 450;
   const ZERO = { x: 0, y: 0 };
   const palette = {
     purple: "#aa9af5", violet: "#aa9af5", blue: "#76adf2", teal: "#6acbb6",
@@ -18,6 +19,13 @@
   const colorOf = (node) => palette[node?.color] || node?.color || ACCENT;
   const blank = (color) => !color || color === "transparent" || color === "#00000000";
   const intersects = (a, b) => a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+
+  function hitsMarquee({ node, bounds }, box) {
+    if (node.kind === "frame" || node.kind === "magicframe") {
+      return bounds.left >= box.left && bounds.right <= box.right && bounds.top >= box.top && bounds.bottom <= box.bottom;
+    }
+    return intersects(bounds, box);
+  }
 
   function extend(bounds, left, top, right, bottom) {
     bounds.left = Math.min(bounds.left, left);
@@ -353,6 +361,7 @@
       this.graph = { nodes: [], edges: [], settings: {} };
       this.byId = new Map();
       this.hidden = new Set();
+      this.groupSelection = new Set();
       this.tool = "select";
       this.images = new Map();
       this.textLayouts = new WeakMap();
@@ -387,7 +396,11 @@
           event.preventDefault();
           this.syncCursor();
         }
-        if (event.key === "Escape") this.cancelConnection();
+        if (event.key === "Escape") {
+          this.cancelConnection();
+          this.cancelMarquee();
+          this.blankTap = null;
+        }
       });
       this.listen(window, "keyup", (event) => {
         if (event.code === "Space") this.releaseSpace();
@@ -395,6 +408,8 @@
       this.listen(window, "blur", () => {
         this.releaseSpace();
         this.clearNodeHover();
+        this.cancelMarquee();
+        this.blankTap = null;
       });
       this.draw();
     }
@@ -419,6 +434,7 @@
 
     setGraph(graph, { viewport } = {}) {
       if (this.graph.assets !== graph.assets) this.images.clear();
+      if (this.graph !== graph) this.blankTap = null;
       this.graph = graph;
       this.byId = new Map(graph.nodes.map((node) => [node.id, node]));
       if (this.hoverNodeId != null && !this.byId.has(this.hoverNodeId)) this.clearNodeHover();
@@ -460,13 +476,22 @@
       this.draw();
     }
 
+    setGroupSelection(ids) {
+      this.groupSelection = new Set(ids || []);
+      this.draw();
+    }
+
     setEditingNode(id) {
       this.editingNode = id;
       this.draw();
     }
 
     setTool(tool) {
-      if (tool !== this.tool) this.cancelConnection();
+      if (tool !== this.tool) {
+        this.cancelConnection();
+        this.cancelMarquee();
+        this.blankTap = null;
+      }
       this.tool = tool;
       if (tool !== "select") this.clearNodeHover();
       this.syncCursor();
@@ -736,7 +761,7 @@
     }
 
     hitGrip(point) {
-      if (this.selection?.kind !== "node" || this.tool === "node" || this.tool === "pan") return null;
+      if (this.groupSelection.size > 1 || this.selection?.kind !== "node" || this.tool === "node" || this.tool === "pan") return null;
       const node = this.byId.get(this.selection.id);
       if (!node || this.editingNode === node.id || this.hidden.has(node.id) || node.w * this.camera.zoom < 18) return null;
       const grip = this.nodeGrip(node);
@@ -761,7 +786,7 @@
     }
 
     hitEdgeGrip(point) {
-      if (this.selection?.kind !== "edge" || this.tool !== "select") return null;
+      if (this.groupSelection.size > 1 || this.selection?.kind !== "edge" || this.tool !== "select") return null;
       this.ensureGeometry();
       const route = this.routeById.get(this.selection.id);
       const handles = this.edgeGrips(route);
@@ -779,6 +804,7 @@
     }
 
     select(id, kind = "node") {
+      if (id == null) this.groupSelection.clear();
       this.setSelection(id, kind);
       this.callbacks.onSelect?.(id, kind);
     }
@@ -789,15 +815,30 @@
       this.draw();
     }
 
+    cancelMarquee() {
+      if (this.drag?.type !== "marquee") return;
+      const { pointerId } = this.drag;
+      this.drag = null;
+      this.touches.delete(pointerId);
+      this.suppressDoubleClick = true;
+      if (this.canvas.hasPointerCapture?.(pointerId)) this.canvas.releasePointerCapture(pointerId);
+      this.syncCursor();
+      this.draw();
+    }
+
     syncCursor() {
       const pan = this.tool === "pan" || this.space;
       this.canvas.style.cursor = this.drag?.type === "pan" && this.drag.moved || this.drag?.type === "node" && this.drag.moved ? "grabbing" :
-        pan ? "grab" : this.tool === "connect" || this.tool === "node" || this.hoverGrip ? "crosshair" :
+        pan ? "grab" : this.drag?.type === "marquee" || this.tool === "connect" || this.tool === "node" || this.hoverGrip ? "crosshair" :
         this.hover ? "pointer" : "default";
     }
 
     pointerDown(event) {
       const screen = this.pointerPosition(event);
+      const time = number(event.timeStamp, performance.now());
+      const firstTap = this.blankTap;
+      this.blankTap = null;
+      this.suppressDoubleClick = false;
       if (event.pointerType === "touch") {
         if (this.touches.size >= 2) return;
         this.touches.set(event.pointerId, screen);
@@ -837,7 +878,15 @@
       } else {
         const edge = this.hitEdge(point);
         if (edge) this.select(edge.id, "edge");
-        this.drag = { type: "pan", screen, camera: { ...this.camera }, clear: !edge };
+        const slop = event.pointerType === "touch" ? 24 : 14;
+        const doubleTap = firstTap && firstTap.pointerType === event.pointerType && time >= firstTap.time && time - firstTap.time <= DOUBLE_TAP_DELAY &&
+          Math.hypot(screen.x - firstTap.screen.x, screen.y - firstTap.screen.y) <= slop;
+        if (!edge && this.tool === "select" && (event.shiftKey || doubleTap)) {
+          this.drag = { type: "marquee", screen, point, doubleTap };
+        } else {
+          this.drag = { type: "pan", screen, camera: { ...this.camera }, clear: !edge,
+            blankTap: !edge && this.tool === "select", time };
+        }
       }
       this.drag.pointerId = event.pointerId;
       this.canvas.setPointerCapture(event.pointerId);
@@ -883,6 +932,9 @@
       drag.moved = true;
       if (drag.type === "pan") {
         this.setViewport({ x: drag.camera.x + dx, y: drag.camera.y + dy, zoom: drag.camera.zoom });
+      } else if (drag.type === "marquee") {
+        drag.box = pointBounds([drag.point, point]);
+        this.draw();
       } else if (drag.type === "node") {
         const target = this.snapped(drag.node, drag.x + point.x - drag.point.x, drag.y + point.y - drag.point.y,
           event.shiftKey || event.altKey);
@@ -917,7 +969,8 @@
       }
       if (!this.drag || this.drag.pointerId !== event.pointerId) return;
       const drag = this.drag;
-      const point = this.toWorld(this.pointerPosition(event));
+      const screen = this.pointerPosition(event);
+      const point = this.toWorld(screen);
       this.drag = null;
       this.guides = null;
       if (drag.changed) {
@@ -931,7 +984,27 @@
         };
         this.callbacks.onCreate?.(snapped);
       } else if (drag.type === "pan" && drag.clear && !drag.moved && !cancelled) {
+        const time = number(event.timeStamp, performance.now());
+        if (drag.blankTap && time - drag.time <= DOUBLE_TAP_DELAY) {
+          this.blankTap = { time, screen, pointerType: event.pointerType };
+        }
         this.select(null);
+      } else if (drag.type === "marquee" && !cancelled) {
+        const moved = drag.moved || Math.hypot(screen.x - drag.screen.x, screen.y - drag.screen.y) >= 4;
+        if (moved) {
+          this.suppressDoubleClick = true;
+          const box = pointBounds([drag.point, point]);
+          this.ensureGeometry();
+          const ids = this.nodesWithBounds.filter((entry) => hitsMarquee(entry, box)).map(({ node }) => node.id);
+          this.setSelection(ids.length === 1 ? ids[0] : null);
+          this.setGroupSelection(ids);
+          this.callbacks.onMarquee?.(ids);
+        } else if (drag.doubleTap && event.pointerType === "touch") {
+          this.suppressDoubleClick = true;
+          this.callbacks.onCreate?.(point);
+        } else {
+          this.select(null);
+        }
       }
       if (drag.type === "connect" && this.connection) {
         const target = this.hitNode(point);
@@ -944,7 +1017,7 @@
       }
       if (!cancelled && this.tool === "select" && !this.connection && event.pointerType !== "touch") {
         this.hover = this.hitNode(point);
-        this.updateNodeHover(this.pointerPosition(event), event);
+        this.updateNodeHover(screen, event);
       }
       this.syncCursor();
       this.draw();
@@ -998,6 +1071,12 @@
     }
 
     doubleClick(event) {
+      if (this.suppressDoubleClick) {
+        this.suppressDoubleClick = false;
+        event.preventDefault();
+        return;
+      }
+      this.blankTap = null;
       if (this.tool === "pan" || this.tool === "connect") return;
       const point = this.toWorld(this.pointerPosition(event));
       const node = this.hitNode(point);
@@ -1019,14 +1098,16 @@
 
     wheel(event) {
       event.preventDefault();
+      this.blankTap = null;
       const unit = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 360 : 1;
-      const dx = event.deltaX * unit;
-      const dy = event.deltaY * unit;
-      if (!event.ctrlKey && (event.shiftKey || Math.abs(dx) > Math.abs(dy))) {
-        this.setViewport({ ...this.camera, x: this.camera.x - (dx || dy), y: this.camera.y - (event.shiftKey ? 0 : dy) });
-        return;
+      const dx = number(event.deltaX, 0) * unit;
+      const dy = number(event.deltaY, 0) * unit;
+      if (event.ctrlKey) {
+        if (dy) this.zoomBy(Math.exp(-clamp(dy, -160, 160) * .0024), this.pointerPosition(event));
+      } else if (dx || dy) {
+        const shift = event.shiftKey && !dx;
+        this.setViewport({ ...this.camera, x: this.camera.x - (shift ? dy : dx), y: this.camera.y - (shift ? 0 : dy) });
       }
-      if (dy) this.zoomBy(Math.exp(-clamp(dy, -160, 160) * .0024), this.pointerPosition(event));
     }
 
     gridSize() {
@@ -1105,17 +1186,19 @@
       ctx.fillRect(0, 0, width, height);
       if (this.graph.settings?.grid !== false) this.paintGrid(ctx, x, y, zoom, light);
       const area = cameraBounds(this.camera, width, height, 72);
+      const marquee = this.drag?.type === "marquee" ? this.drag.box : null;
       ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       for (const entry of this.drawList) {
         if (!intersects(entry.bounds, area)) continue;
-        if (entry.node) this.paintNode(entry.node, light);
+        if (entry.node) this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined);
         else this.paintEdge(entry, background, light);
       }
       if (this.guides) this.paintGuides(light);
       if (this.connection) this.paintConnection(light);
-      if (!this.drag || this.drag.type !== "pan") this.paintControls(light, background);
+      if (marquee) this.paintMarquee(marquee, light);
+      else if (!this.drag || this.drag.type !== "pan") this.paintControls(light, background);
       if (this.minimap) this.paintMinimap();
     }
 
@@ -1131,11 +1214,12 @@
       }
     }
 
-    paintNode(node, light) {
+    paintNode(node, light, inMarquee) {
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
       const style = node.style || {};
-      const selected = this.selection?.kind === "node" && this.selection.id === node.id && this.editingNode !== node.id;
+      const selectedNode = this.groupSelection.has(node.id) || this.selection?.kind === "node" && this.selection.id === node.id;
+      const selected = (inMarquee ?? selectedNode) && this.editingNode !== node.id;
       const target = this.connection?.target === node.id && this.connection.from !== node.id;
       const imported = node.kind === "image" || Boolean(node.source) ||
         (node.style && !["node", "branch", "root", "card"].includes(node.kind));
@@ -1429,8 +1513,20 @@
       ctx.restore();
     }
 
+    paintMarquee(box, light) {
+      const { left, top, right, bottom } = box;
+      const ctx = this.ctx;
+      ctx.save();
+      ctx.fillStyle = light ? "#6354a71a" : "#b7a7fa25";
+      ctx.strokeStyle = light ? ACCENT : LIGHT_ACCENT;
+      ctx.lineWidth = 1 / this.camera.zoom;
+      ctx.fillRect(left, top, right - left, bottom - top);
+      ctx.strokeRect(left, top, right - left, bottom - top);
+      ctx.restore();
+    }
+
     paintControls(light, background) {
-      if (!this.selection || this.tool === "pan") return;
+      if (!this.selection || this.tool === "pan" || this.groupSelection.size > 1) return;
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
       const accent = light ? ACCENT : LIGHT_ACCENT;

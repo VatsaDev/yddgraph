@@ -304,5 +304,45 @@
     return deltas;
   }
 
-  window.LGFLayout = { hierarchy, branchPositions, planInsertion, repairSpacing };
+  function formatNodes(graph, selectedIds, arrange = true) {
+    const selected = selectedIds ? new Set(selectedIds) : null;
+    const nodes = graph.nodes.filter(node => !isFrame(node));
+    const movable = nodes.filter(node => (!selected || selected.has(node.id)) && !isLocked(node));
+    if (!movable.length) return new Map();
+
+    const bounds = new Map(movable.map(node => [node.id, nodeRect(node)]));
+    const moving = new Set(bounds.keys());
+    const placed = spatialIndex();
+    for (const node of nodes) if (!moving.has(node.id)) placed.add(nodeRect(node));
+
+    let positions = new Map();
+    if (arrange) {
+      const sorted = movable.map(node => bounds.get(node.id)).sort((a, b) => a.y - b.y || a.x - b.x);
+      let left = Infinity;
+      for (const rect of sorted) left = Math.min(left, rect.x);
+      const boxes = sorted.map(rect => ({ id: rect.id, w: rect.right - rect.x, h: rect.bottom - rect.y }));
+      const edges = graph.edges.filter(edge => moving.has(edge.from) && moving.has(edge.to))
+        .sort((a, b) => middleY(bounds.get(a.to)) - middleY(bounds.get(b.to)));
+      positions = branchPositions({ nodes: boxes, edges, settings: graph.settings }, left, sorted[0].y);
+    }
+
+    const onCanvas = [];
+    for (const original of bounds.values()) {
+      const position = positions.get(original.id);
+      onCanvas.push({ original, target: position ? translate(original, position.x - original.x, position.y - original.y) : original });
+    }
+    onCanvas.sort((a, b) => a.target.y - b.target.y || a.target.x - b.target.x);
+    const gap = spacing(graph);
+    const deltas = new Map();
+    for (const { original, target } of onCanvas) {
+      const shift = clearY([target], placed, 0, 0, gap, 1);
+      placed.add(translate(target, 0, shift));
+      const x = target.x - original.x;
+      const y = target.y - original.y + shift;
+      if (Math.abs(x) > 1e-8 || Math.abs(y) > 1e-8) deltas.set(original.id, { x, y });
+    }
+    return deltas;
+  }
+
+  window.LGFLayout = { hierarchy, branchPositions, planInsertion, repairSpacing, formatNodes };
 })();
