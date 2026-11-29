@@ -11,21 +11,35 @@
   const normalize = value => String(value ?? '').normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '');
   const terms = value => normalize(value).match(tokenPattern) || [];
   const canonical = value => terms(value).join(' ');
-  const topicGroups = [
-    [['horror', 'horror fiction', 'supernatural horror', 'gothic horror', 'haunting', 'spooky', 'scary'],
-      'witch witches witchcraft ghost ghosts haunt haunted haunting curse cursed curses occult demon demons possession wraith wraiths undead horror nightmare nightmares'],
-    [['folklore', 'mythology', 'fantasy creatures', 'mythical creatures'],
-      'folklore myth mythical legend legends witch witches ghost ghosts spirit spirits dragon dragons troll trolls elf elves giant giants fae fairy fairies werewolf werewolves vampire vampires'],
-    [['witchcraft', 'sorcery', 'occult magic'],
-      'witch witches witchcraft sorcery wizard wizards spell spells occult hex hexes curse curses cursed ritual rituals enchantment enchantments coven covens potion potions'],
-  ].map(([queries, concepts]) => ({ queries: new Set(queries), concepts: new Set(terms(concepts)) }));
 
-  function topicEvidence(query) {
-    const key = canonical(query);
-    const topic = topicGroups.find(({ queries }) => queries.has(key));
-    if (!topic) return null;
-    const contains = text => terms(text).some(word => topic.concepts.has(word));
-    return (label, passage) => contains(label) ? .1 : contains(passage) ? .055 : 0;
+  const lexicalWeight = { name: 2, title: 1.15, content: .92, approximate: .52, context: .29 };
+  const direct = result => ['name', 'title', 'content'].includes(result.evidence);
+
+  function lexicalEvidence(entry, phrase, words, hit) {
+    if (entry.clean.label === phrase) return 'name';
+    if (words.every(word => entry.words.label.has(word))) return 'title';
+    if (words.every(word => entry.words.label.has(word) || entry.words.notes.has(word))) return 'content';
+    return hit?.field === 'label' || hit?.field === 'notes' ? 'approximate' : 'context';
+  }
+
+  function fuse(lexical, notes, images) {
+    if (!notes.length && !images.length) return lexical;
+    // Rank fusion keeps confidence scales from the text, semantic and image engines independent.
+    const entries = new Map();
+    const add = (row, contribution) => {
+      const match = entries.get(row.id);
+      if (!match) entries.set(row.id, { result: row, relevance: contribution });
+      else {
+        match.relevance += contribution;
+        match.result = { ...match.result, ...row };
+      }
+    };
+    lexical.forEach((row, index) => add(row, (lexicalWeight[row.evidence] ?? .29) / (9 + index)));
+    notes.forEach((row, index) => add(row, 1 / (9 + index)));
+    images.forEach((row, index) => add(row, (entries.has(row.id) ? .32 : .76) / (9 + index)));
+    return [...entries.values()]
+      .sort((left, right) => Number(right.result.evidence === 'name') - Number(left.result.evidence === 'name') || right.relevance - left.relevance)
+      .map(entry => entry.result);
   }
 
   function plan(raw, mode = 'any') {
@@ -306,7 +320,12 @@
       const phrase = canonical(spec.query);
       const ranked = spec.mode === 'exact' ? exact(entries, spec.query) : entries.map(entry => scoreEntry(entry, groups, phrase, spec.query)).filter(Boolean);
       ranked.sort((a, b) => b.score - a.score);
-      return { total: ranked.length, results: ranked.slice(0, limit) };
+      const results = ranked.slice(0, limit);
+      if (spec.mode === 'any' && spec.meaning && phrase) {
+        const words = phrase.split(' ');
+        for (const row of results) row.evidence = lexicalEvidence(byId.get(row.id), phrase, words, row.hit);
+      }
+      return { total: ranked.length, results };
     }
 
     function regex(spec, options) {
@@ -337,5 +356,5 @@
     return { query, regex, display };
   }
 
-  globalThis.LGFSearch = { create, plan, topicEvidence };
+  globalThis.LGFSearch = { create, plan, direct, fuse };
 })();

@@ -855,27 +855,19 @@
   })[backend] || '';
   const withBackend = (message, backend) => backend ? `${message} · ${backend}` : message;
 
-  async function findNotes(corpus, spec, lexical, signal) {
+  async function findNotes(corpus, spec, signal) {
     const engine = await getSemantic();
     signal.throwIfAborted();
     const passages = searchPassages(corpus);
     const ranked = await engine.search(spec.query, passages.entries, { signal });
-    const evidence = window.LGFSearch.topicEvidence(spec.query);
-    if (evidence) {
-      for (const row of ranked) {
-        const passage = passages.byId.get(row.id);
-        if (passage) row.score += evidence(corpus.byId.get(passage.id)?.label, passage.preview);
-      }
-      ranked.sort((left, right) => right.score - left.score);
-    }
-    const seen = new Set(lexical.results.map(result => result.id));
+    const seen = new Set();
     const results = [];
     for (const row of ranked) {
       const found = passages.byId.get(row.id);
       if (!found || seen.has(found.id) || !Number.isFinite(row.score)) continue;
       seen.add(found.id);
       results.push({ id: found.id, preview: found.preview, score: row.score });
-      if (results.length >= (spec.mode === 'semantic' ? 60 : 18)) break;
+      if (results.length >= (spec.mode === 'semantic' ? 60 : 24)) break;
     }
     return { results, backend: searchBackend(engine.backend) };
   }
@@ -897,24 +889,7 @@
   }
 
   function combineSmart(lexical, notes, images) {
-    const imageByNode = new Map(images.map(row => [row.id, row.image]));
-    const seen = new Set();
-    const result = [];
-    const append = row => {
-      if (!row || seen.has(row.id)) return;
-      seen.add(row.id);
-      const preview = imageByNode.get(row.id);
-      result.push(preview && !row.image ? { ...row, image: preview } : row);
-    };
-    const primary = Math.min(4, lexical.length);
-    lexical.slice(0, primary).forEach(append);
-    const rest = lexical.slice(primary).concat(notes);
-    for (let i = 0; i < Math.max(rest.length, images.length); i++) {
-      if (!lexical.length) append(images[i]);
-      append(rest[i]);
-      if (lexical.length) append(images[i]);
-    }
-    return result;
+    return window.LGFSearch.fuse(lexical, notes, images);
   }
 
   function imageProgress({ phase, completed, total, backend }) {
@@ -947,13 +922,14 @@
     const imagesOnly = spec.mode === 'images' || categories;
     const semanticOnly = spec.mode === 'semantic';
     const lexical = imagesOnly || semanticOnly ? empty : corpus.index.query(spec, corpus.records.length);
-    const catalog = spec.meaning && (imagesOnly || spec.mode === 'any' && lexical.total < 20) ? visualCatalog(corpus) : null;
+    const direct = lexical.results.filter(window.LGFSearch.direct).length;
+    const catalog = spec.meaning && (imagesOnly || spec.mode === 'any' && direct < 20) ? visualCatalog(corpus) : null;
     if (imagesOnly && spec.query.excludeId && catalog.assets.length < 2) {
       drawSearch(job, corpus, empty, 'Add another image to find similar pictures.');
       return;
     }
     const wantsImages = Boolean(catalog?.assets.length);
-    const wantsNotes = !imagesOnly && spec.meaning && corpus.records.length && (semanticOnly || lexical.total < 20);
+    const wantsNotes = !imagesOnly && spec.meaning && corpus.records.length && (semanticOnly || direct < 20);
     if (!wantsImages && !wantsNotes) {
       let message = '';
       if (imagesOnly) message = !spec.meaning ? categories ? 'Enter an image category.' : 'Enter words that describe the image.' :
@@ -977,7 +953,7 @@
     }
     showResults();
     const pending = [];
-    if (wantsNotes) pending.push(findNotes(corpus, spec, lexical, signal).then(result => {
+    if (wantsNotes) pending.push(findNotes(corpus, spec, signal).then(result => {
       notes = result.results;
       noteStatus = notes.length ? withBackend(`${notes.length} closest notes`, result.backend) : '';
       showResults();
