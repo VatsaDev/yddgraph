@@ -2,8 +2,8 @@
   "use strict";
 
   const BACKGROUND = "#ffffff";
-  const ACCENT = "#363636";
-  const LIGHT_ACCENT = "#d3d3d3";
+  const ACCENT = "#2a704e";
+  const LIGHT_ACCENT = "#a9d5ba";
   const MIN = .0001;
   const MAX = 5;
   const DOUBLE_TAP_DELAY = 450;
@@ -130,11 +130,14 @@
           { x: from.x + from.w + loop, y: from.y + from.h + loop },
           { x: from.x + from.w, y: from.y + from.h * .65 },
         ];
-      } else if (edge.kind === "tree" && start.horizontal && end.horizontal &&
-          (dx > 0 && start.side === "right" && end.side === "left" || dx < 0 && start.side === "left" && end.side === "right")) {
-        // Matching x controls keep siblings in port order across the whole corridor.
-        points = [start, { x: start.x + dx * .29, y: start.y + dy * .16 },
-          { x: end.x - dx * .42, y: end.y }, end];
+      } else if (edge.kind === "tree" && start.lead && end.lead && start.horizontal === end.horizontal &&
+          start.side !== end.side && (start.horizontal ? (start.lead.x - start.x) * dx : (start.lead.y - start.y) * dy) > 0) {
+        // Round the fan along the terminal axis, whichever side of the ring it faces.
+        const along = start.horizontal ? "x" : "y";
+        const across = start.horizontal ? "y" : "x";
+        const a = end[along] - start[along], b = end[across] - start[across];
+        points = [start, { [along]: start[along] + a * .29, [across]: start[across] + b * .16 },
+          { [along]: end[along] - a * .42, [across]: end[across] }, end];
       } else {
         const sameAxis = start.horizontal === end.horizontal;
         const bend = sameAxis ? Math.min(shift, Math.max(2, Math.abs(start.horizontal ? dx : dy) * .49)) : shift;
@@ -1637,8 +1640,8 @@
       const rectY = (y + view.top * scale) * dpr;
       const rectW = (view.right - view.left) * scale * dpr;
       const rectH = (view.bottom - view.top) * scale * dpr;
-      ctx.strokeStyle = "#777777";
-      ctx.fillStyle = "#77777719";
+      ctx.strokeStyle = ACCENT;
+      ctx.fillStyle = "#2a704e19";
       ctx.lineWidth = dpr;
       ctx.fillRect(rectX, rectY, rectW, rectH);
       ctx.strokeRect(rectX, rectY, rectW, rectH);

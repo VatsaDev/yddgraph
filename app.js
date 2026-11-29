@@ -49,6 +49,14 @@
   let visualEnginePromise;
   let lastVisualAssets = [];
   let imageQueryNodeId = null;
+  const drive = window.LGFDrive;
+  const freshDriveFile = () => ({ key: uid(), ref: {}, pack: null });
+  let driveFile = freshDriveFile();
+  let driveClient, driveAccount;
+  let localInfo = 'Local workspace', driveInfo = '';
+  const queuedDocuments = new Set();
+  const assetHashes = new WeakMap();
+  const driveQueue = drive.createQueue({ write: writeDrive, status: updateDriveSave, available: () => driveClient?.active() });
 
   const canvas = new window.LGFCanvas($('graphCanvas'), {
     onSelect: (id, kind) => select(id, kind),
@@ -68,7 +76,7 @@
       setText('zoomValue', `${Number(percent.toFixed(percent < 1 ? 2 : percent < 10 ? 1 : 0))}%`);
       if (inlineEdit) placeInlineEditor(viewport);
       if (hoveredNodeId != null) positionHoverChild();
-      scheduleSave();
+      scheduleSave(false);
     },
     onHoverNode: id => {
       hoveredNodeId = id;
@@ -82,7 +90,7 @@
   function snapshot() {
     return {
       graph: { ...graph, viewport: canvas.getViewport(), nodes: clone(graph.nodes), edges: clone(graph.edges), settings: { ...graph.settings }, assets: { ...graph.assets } },
-      selection: { ...selection }, boxedNodes: Array.from(boxedNodes), collapsed: Array.from(collapsed),
+      selection: { ...selection }, boxedNodes: Array.from(boxedNodes), collapsed: Array.from(collapsed), drive: driveFile,
     };
   }
 
@@ -94,6 +102,11 @@
   }
 
   function restore(state) {
+    if (state.drive && state.drive !== driveFile) {
+      preserveDriveDraft();
+      driveFile = state.drive;
+      driveInfo = '';
+    }
     graph = state.graph;
     selection = state.selection;
     boxedNodes = new Set(state.boxedNodes || []);
@@ -145,6 +158,8 @@
   let dbPromise;
   function getDb() { return dbPromise ||= database(); }
 
+  function renderSaveState() { setText('graphInfo', driveInfo || localInfo); }
+
   async function save() {
     try {
       const db = await getDb();
@@ -152,17 +167,19 @@
       const store = tx.objectStore('workspaces');
       const { assets, ...document } = graph;
       if (assets !== savedAssets) store.put(assets, 'assets');
-      store.put({ graph: { ...document, viewport: canvas.getViewport() }, collapsed: Array.from(collapsed) }, 'latest');
+      store.put({ graph: { ...document, viewport: canvas.getViewport() }, collapsed: Array.from(collapsed), drive: driveFile }, 'latest');
       await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error); });
       savedAssets = assets;
-      setText('graphInfo', 'Saved locally');
+      localInfo = 'Saved locally';
     } catch {
-      setText('graphInfo', 'Session only');
+      localInfo = 'Session only';
     }
+    renderSaveState();
   }
 
-  function scheduleSave() {
+  function scheduleSave(contentChange = true) {
     if (!saving) return;
+    if (contentChange) queueDriveSave();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(save, 550);
   }
@@ -183,8 +200,248 @@
       }
       return saved;
     } catch {
-      setText('graphInfo', 'Session only');
+      localInfo = 'Session only';
+      renderSaveState();
       return null;
+    }
+  }
+
+  function driveSnapshot() {
+    return { ...graph, viewport: canvas.getViewport(), nodes: clone(graph.nodes), edges: clone(graph.edges),
+      settings: { ...graph.settings }, assets: graph.assets };
+  }
+
+  function saveDriveDraft(doc, graphSnapshot) {
+    void getDb().then(db => {
+      const store = db.transaction('workspaces', 'readwrite').objectStore('workspaces');
+      const key = 'drive/' + doc.key;
+      if (!graphSnapshot) store.delete(key);
+      else if (doc.dirty) store.put({ doc, graph: graphSnapshot }, key);
+    }).catch(() => {});
+  }
+
+  function queueDriveSave(force = false) {
+    if (!force && !driveFile.ref.id && !graph.nodes.length && !graph.edges.length && graph.title === 'Untitled graph') return;
+    driveFile.dirty = true;
+    if (!driveClient && !driveFile.owner) return;
+    if (driveFile.conflict) return;
+    const doc = driveFile;
+    if (driveAccount && !doc.owner) doc.owner = driveAccount.permissionId;
+    queuedDocuments.add(doc.key);
+    driveQueue.enqueue(doc, driveSnapshot);
+    driveInfo = driveClient?.active() ? 'Drive save queued' : 'Reconnect Drive to sync';
+    renderSaveState();
+  }
+
+  function preserveDriveDraft() {
+    if (!driveFile.dirty || !driveFile.owner) return;
+    const doc = driveFile;
+    const snapshot = driveSnapshot();
+    driveQueue.freeze(doc, snapshot);
+    saveDriveDraft(doc, snapshot);
+  }
+
+  async function loadDriveDrafts() {
+    try {
+      const store = (await getDb()).transaction('workspaces').objectStore('workspaces');
+      const get = store.getAll(IDBKeyRange.bound('drive/', 'drive/\uffff'));
+      const drafts = await new Promise((resolve, reject) => {
+        get.onsuccess = () => resolve(get.result);
+        get.onerror = () => reject(get.error);
+      });
+      for (const { doc, graph } of drafts) {
+        if (!doc.dirty || doc.conflict || doc.owner !== driveAccount?.permissionId ||
+            doc.key === driveFile.key || queuedDocuments.has(doc.key)) continue;
+        queuedDocuments.add(doc.key);
+        driveQueue.enqueue(doc, () => graph);
+      }
+    } catch { /* The current draft can still save without a local database. */ }
+  }
+
+  function assetHash(assets) {
+    if (!assetHashes.has(assets)) {
+      const values = Object.keys(assets).sort().map(id => [id, typeof assets[id] === 'string' ? assets[id] : assets[id]?.dataURL])
+        .filter(([, url]) => /^data:image\//i.test(url || ''));
+      assetHashes.set(assets, values.length ? crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(values)))
+        .then(data => [...new Uint8Array(data)].map(byte => byte.toString(16).padStart(2, '0')).join('')) : Promise.resolve(''));
+    }
+    return assetHashes.get(assets);
+  }
+
+  async function writeDrive(doc, content) {
+    const client = driveClient, account = driveAccount;
+    if (!client?.active() || !account) throw new Error('Reconnect Google Drive to finish saving.');
+    if (doc.owner && doc.owner !== account.permissionId) {
+      throw Object.assign(new Error('This graph belongs to a different Drive account. Save a separate copy to this account.'), { status: 409 });
+    }
+    doc.owner = account.permissionId;
+    const name = content.title.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/[. ]+$/, '') || 'Untitled graph';
+    const signature = await assetHash(content.assets);
+    const media = Object.fromEntries(Object.entries(content.assets).map(([id, asset]) => [id,
+      typeof asset === 'string' ? { dataURL: asset } : asset]));
+    if (signature && doc.pack?.signature !== signature) doc.pack = { signature, ref: {} };
+    if (signature && !doc.pack.ref.version) {
+      const images = await bundles.createBundle({ title: 'Graph images', nodes: [], edges: [], assets: media });
+      await client.write(doc.pack.ref, images, { name: name + ' · images.lgf.zip', appProperties: { yddgraph: 'media-v1' } });
+    }
+    if (!signature) doc.pack = null;
+    const assets = Object.fromEntries(Object.entries(media).map(([id, asset]) => {
+      const { dataURL, ...metadata } = asset || {};
+      return [id, metadata];
+    }));
+    const payload = new Blob([format.serializeGraph({ ...content, assets })], { type: 'application/json' });
+    const appProperties = { yddgraph: drive.marker };
+    if (doc.pack || doc.ref.version) Object.assign(appProperties, { media: doc.pack?.ref.id ?? null, assetHash: signature || null });
+    const saved = await client.write(doc.ref, payload, { name: name + '.lgf', appProperties });
+    doc.storedName = saved.name;
+  }
+
+  function updateDriveSave(doc, phase, error) {
+    if (phase === 'saved') {
+      doc.dirty = false;
+      queuedDocuments.delete(doc.key);
+      saveDriveDraft(doc, null);
+    } else if (phase === 'error' && error.status === 409) {
+      doc.conflict = true;
+      queuedDocuments.delete(doc.key);
+      if (doc === driveFile) saveDriveDraft(doc, driveSnapshot());
+    }
+    if (doc !== driveFile) return;
+    driveInfo = phase === 'saved' ? 'Saved to Drive' : phase === 'syncing' ? 'Saving to Drive…' :
+      phase === 'queued' ? 'Drive save queued' : driveClient?.active() ? 'Drive save paused' : 'Reconnect Drive to sync';
+    renderSaveState();
+    if (error) {
+      driveMessage(error.message);
+      status(error.message);
+      renderDriveAccess();
+    }
+    if (phase === 'saved' && $('driveDialog').open) void refreshDriveList();
+    if (phase === 'saved' || phase === 'error') scheduleSave(false);
+  }
+
+  function driveMessage(message = '') {
+    setText('driveStatus', message);
+    hide('driveStatus', !message);
+  }
+
+  function renderDriveAccess() {
+    const connected = !!driveClient?.active();
+    $('driveButton').dataset.active = String(connected);
+    hide('driveSetup', connected);
+    hide('driveFiles', !connected);
+    hide('driveCopy', !driveFile.conflict);
+    $('driveSave').disabled = !!driveFile.conflict;
+    setText('driveAccount', connected ? (driveAccount?.displayName || 'Google Drive connected') : 'Store graphs and their images in your Drive.');
+  }
+
+  async function refreshDriveList() {
+    const client = driveClient;
+    if (!client?.active()) { renderDriveAccess(); return; }
+    const list = $('driveList');
+    try {
+      const files = await client.list();
+      if (driveClient !== client) return;
+      const entries = files.map(file => {
+        const button = document.createElement('button');
+        const name = document.createElement('span');
+        const time = document.createElement('small');
+        name.textContent = file.name.replace(/\.lgf$/i, '');
+        time.textContent = file.modifiedTime ? new Date(file.modifiedTime).toLocaleString() : '';
+        button.type = 'button';
+        if (driveFile.ref.id === file.id) button.setAttribute('aria-current', 'true');
+        button.append(name, time);
+        button.addEventListener('click', () => openDriveGraph(file));
+        return button;
+      });
+      if (!entries.length) {
+        const empty = document.createElement('p');
+        empty.className = 'drive-hint';
+        empty.textContent = 'No graphs saved to this account yet.';
+        entries.push(empty);
+      }
+      list.replaceChildren(...entries);
+    } catch (error) {
+      if (driveClient === client) { driveMessage(error.message); renderDriveAccess(); }
+    }
+  }
+
+  async function openDriveGraph(listItem) {
+    if (driveFile.ref.id === listItem.id && driveFile.dirty && !driveFile.conflict) {
+      $('driveDialog').close();
+      return;
+    }
+    const client = driveClient, account = driveAccount, token = ++importToken;
+    if (!client?.active() || !account) return;
+    driveMessage('Opening from Google Drive…');
+    try {
+      const { file } = await client.meta(listItem.id);
+      const assetId = file.appProperties?.media;
+      const [body, imageArchive] = await Promise.all([client.download(file.id), assetId ? client.download(assetId) : null]);
+      const incoming = await format.readGraph(await body.text(), file.name);
+      if (imageArchive) {
+        const images = (await bundles.readBundle(imageArchive)).assets;
+        for (const [id, asset] of Object.entries(incoming.assets)) {
+          if (images?.[id]?.dataURL) asset.dataURL = images[id].dataURL;
+        }
+      }
+      const checked = await client.meta(file.id);
+      if (token !== importToken || client !== driveClient) return;
+      if (checked.file.version !== file.version) throw new Error('This graph changed while opening. Open it again for the latest version.');
+      record();
+      installGraph(incoming, { drive: { ...freshDriveFile(), owner: account.permissionId,
+        ref: { id: file.id, version: file.version }, pack: assetId ?
+          { signature: file.appProperties.assetHash, ref: { id: assetId, version: 'stored' } } : null } });
+      driveInfo = 'Saved to Drive';
+      renderSaveState();
+      scheduleSave(false);
+      $('driveDialog').close();
+      status('Opened from Google Drive');
+    } catch (error) {
+      if (token === importToken && client === driveClient) { driveMessage(error.message); renderDriveAccess(); }
+    }
+  }
+
+  function openDriveDialog() {
+    let clientId = window.YDDGRAPH_GOOGLE_CLIENT_ID || '';
+    try { clientId ||= localStorage.getItem('yddgraph-google-client-id') || ''; } catch {}
+    $('driveClientId').value = clientId;
+    setText('driveOrigin', location.origin);
+    driveMessage();
+    renderDriveAccess();
+    $('driveDialog').showModal();
+    if (driveClient?.active()) void refreshDriveList();
+    else {
+      $('driveConnect').disabled = true;
+      drive.loadGoogle().then(() => { $('driveConnect').disabled = false; })
+        .catch(error => driveMessage(error.message));
+    }
+  }
+
+  async function connectDrive() {
+    const id = $('driveClientId').value.trim();
+    $('driveConnect').disabled = true;
+    let client;
+    try {
+      client = await drive.connect(id);
+      const account = await client.identity();
+      if (!account?.permissionId) throw new Error('Google Drive did not return an account identity.');
+      driveClient?.disconnect();
+      driveClient = client;
+      driveAccount = account;
+      try { localStorage.setItem('yddgraph-google-client-id', id); } catch {}
+      driveMessage();
+      renderDriveAccess();
+      await loadDriveDrafts();
+      if (driveFile.dirty || !driveFile.ref.version) queueDriveSave();
+      else driveInfo = 'Drive connected';
+      renderSaveState();
+      driveQueue.resume();
+      void refreshDriveList();
+    } catch (error) {
+      client?.disconnect();
+      driveMessage(error.message);
+    } finally {
+      $('driveConnect').disabled = false;
     }
   }
 
@@ -1215,6 +1472,10 @@
   }
 
   function installGraph(incoming, savedState) {
+    if (saving) preserveDriveDraft();
+    driveFile = savedState?.drive || freshDriveFile();
+    driveInfo = driveFile.owner && !driveClient?.active() ? 'Reconnect Drive to sync' : '';
+    renderSaveState();
     graph = { ...incoming, settings: { ...defaults, ...incoming.settings }, assets: incoming.assets || {} };
     lastVisualAssets = [];
     imageQueryNodeId = null;
@@ -1456,6 +1717,33 @@
   }
 
   listen('exportButton', 'click', exportGraph);
+  listen('driveButton', 'click', openDriveDialog);
+  listen('driveClose', 'click', () => $('driveDialog').close());
+  listen('driveConnect', 'click', connectDrive);
+  listen('driveDisconnect', 'click', () => {
+    driveClient?.disconnect();
+    driveClient = driveAccount = null;
+    driveInfo = driveFile.owner ? 'Drive disconnected' : '';
+    renderSaveState();
+    renderDriveAccess();
+    driveMessage();
+    void drive.loadGoogle().catch(error => driveMessage(error.message));
+  });
+  listen('driveSave', 'click', () => {
+    finishInlineEdit();
+    finishEditing();
+    queueDriveSave(true);
+    void driveQueue.flush(driveFile);
+  });
+  listen('driveCopy', 'click', () => {
+    if (!driveFile.conflict) return;
+    preserveDriveDraft();
+    driveFile = freshDriveFile();
+    driveMessage();
+    renderDriveAccess();
+    queueDriveSave(true);
+    void driveQueue.flush(driveFile);
+  });
   listen('spacingButton', 'click', () => menu('spacingMenu', 'spacingButton'));
   listen('applySpacingButton', 'click', () => {
     applyLayout({ nodeGap: spacingValue('nodeGap'), levelGap: spacingValue('levelGap') });
@@ -1635,13 +1923,18 @@
     if (saved?.graph?.nodes && past.length === 0 && importToken === 0) installGraph(saved.graph, saved);
     else if (past.length === 0 && importToken === 0) installGraph(graph);
     saving = true;
-    if (saved) setText('graphInfo', 'Saved locally');
-    else if (!$('graphInfo').textContent) setText('graphInfo', 'Local workspace');
+    if (saved) localInfo = 'Saved locally';
+    renderSaveState();
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (saving && document.visibilityState === 'hidden') { clearTimeout(saveTimer); save(); }
+    if (saving && document.visibilityState === 'hidden') {
+      clearTimeout(saveTimer);
+      save();
+      void driveQueue.flush();
+    }
   });
+  window.addEventListener('online', () => driveQueue.resume());
   refresh();
   start();
 })();

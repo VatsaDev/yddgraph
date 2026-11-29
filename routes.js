@@ -203,11 +203,7 @@
         const explicit = local ? { x: entry.node.x + local.x, y: entry.node.y + local.y } : absolute || null;
         const target = other?.center || free;
         if (!target) continue;
-        let side = explicit ? nearestSide(entry.bounds, explicit) : sideBetween(entry, target);
-        if (!explicit && edge.kind === "tree" && other) {
-          if (other.bounds.left > entry.bounds.right) side = "right";
-          else if (other.bounds.right < entry.bounds.left) side = "left";
-        }
+        const side = explicit ? nearestSide(entry.bounds, explicit) : sideBetween(entry, target);
         const key = entry.node.id + "\u0000" + side;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push({ edge, entry, side, role, target, explicit });

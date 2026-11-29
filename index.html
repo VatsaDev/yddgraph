@@ -6,18 +6,19 @@
   <meta name="theme-color" content="#ffffff">
   <meta name="description" content="A local-first browser workspace for organizing and editing large graphs.">
   <title>yddgraph</title>
-  <link rel="stylesheet" href="./styles.css?v=8">
-  <link rel="icon" href="./tree.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css?v=9">
+  <link rel="icon" href="./tree.svg?v=2" type="image/svg+xml">
   <script src="./formats.js?v=3" defer></script>
   <script src="./attachments.js" defer></script>
   <script src="./bundle.js" defer></script>
-  <script src="./routes.js?v=4" defer></script>
-  <script src="./canvas.js?v=4" defer></script>
-  <script src="./layout.js?v=4" defer></script>
+  <script src="./routes.js?v=5" defer></script>
+  <script src="./canvas.js?v=5" defer></script>
+  <script src="./layout.js?v=5" defer></script>
   <script src="./search.js?v=7" defer></script>
   <script src="./search-semantic.js?v=6" defer></script>
   <script src="./search-vision.js?v=7" defer></script>
-  <script src="./app.js?v=7.2" defer></script>
+  <script src="./drive.js?v=1" defer></script>
+  <script src="./app.js?v=7.3" defer></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -49,13 +50,17 @@
   <div class="workspace">
     <header class="app-header">
       <div class="brand" aria-label="yddgraph">
-        <img class="brand-icon" src="./tree.svg" width="24" height="24" alt="">
+        <img class="brand-icon" src="./tree.svg?v=2" width="25" height="25" alt="">
         <span class="brand-name">yddgraph</span>
       </div>
       <div class="document-title">
         <input id="graphTitle" aria-label="Graph title" maxlength="140" value="Untitled graph" spellcheck="false">
       </div>
       <div class="header-actions">
+        <button id="driveButton" class="button drive-button" type="button" title="Open or autosave graphs in Google Drive" aria-label="Google Drive" aria-haspopup="dialog">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17H6.5a3.5 3.5 0 1 1 .7-6.93 5.15 5.15 0 0 1 10-1.58A4.3 4.3 0 0 1 18 17h-1M12 20v-7m-3 3 3-3 3 3"/></svg>
+          <span>Drive</span>
+        </button>
         <div class="open-controls">
           <button id="importButton" class="button header-open" type="button" title="Open graph (Ctrl+O)">
             <span>Open</span>
@@ -234,6 +239,29 @@
       </div>
     </footer>
   </div>
+
+  <dialog id="driveDialog" class="dialog drive-dialog" aria-labelledby="driveTitle">
+    <div class="dialog-top">
+      <div><h2 id="driveTitle">Google Drive</h2><p id="driveAccount">Store graphs and their images in your Drive.</p></div>
+      <button id="driveClose" class="tool icon-button" type="button" aria-label="Close Drive"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div id="driveSetup">
+      <label for="driveClientId">Google OAuth web client ID</label>
+      <input id="driveClientId" type="text" autocomplete="off" spellcheck="false" placeholder="…apps.googleusercontent.com">
+      <p class="drive-hint">Enable the Drive API and add <code id="driveOrigin"></code> as an authorized JavaScript origin. <a href="https://developers.google.com/identity/oauth2/web/guides/get-google-api-clientid" target="_blank" rel="noreferrer">Google setup</a></p>
+      <button id="driveConnect" class="button primary" type="button">Connect Google Drive</button>
+    </div>
+    <div id="driveFiles" hidden>
+      <div class="drive-toolbar">
+        <button id="driveSave" class="button primary" type="button">Save now</button>
+        <button id="driveCopy" class="button secondary" type="button" hidden>Save a separate copy</button>
+        <button id="driveDisconnect" class="button secondary" type="button">Disconnect</button>
+      </div>
+      <p class="drive-hint">Changes are queued for Drive every 5 seconds.</p>
+      <div id="driveList" class="drive-list" aria-label="Graphs in Google Drive"></div>
+    </div>
+    <p id="driveStatus" class="drive-hint" role="status" hidden></p>
+  </dialog>
 
   <dialog id="generateDialog" class="dialog" aria-labelledby="generateTitle">
     <div class="dialog-top">

@@ -112,6 +112,146 @@
     return positions;
   }
 
+  function radialTree(tree, root, gap, levelGap) {
+    const turn = Math.PI * 2;
+    const order = [root];
+    const levels = [];
+    const ink = new Map(), padded = new Map(), branchOf = new Map();
+    for (let index = 0; index < order.length; index++) {
+      const id = order[index];
+      const level = tree.depth.get(id);
+      const { w, h } = tree.nodes.get(id);
+      (levels[level] ||= []).push(id);
+      ink.set(id, Math.hypot(w, h) / 2);
+      padded.set(id, Math.hypot(w + gap, h + gap) / 2);
+      for (const child of tree.children.get(id) || []) {
+        branchOf.set(child, id === root ? child : branchOf.get(id));
+        order.push(child);
+      }
+    }
+
+    const branches = tree.children.get(root) || [];
+    const seam = -Math.PI / 2;
+    const branchGap = branches.length > 1 ? Math.min(.1, .78 / branches.length) : 0;
+    const usable = turn - branches.length * branchGap;
+    const thickness = levels.map(ids => ids.reduce((largest, id) => Math.max(largest, ink.get(id)), 0));
+    const branchIndex = new Map(branches.map((id, index) => [id, index]));
+    const rings = levels.slice(1).map(ids => {
+      const groups = new Map();
+      for (const id of ids) {
+        const branch = branchIndex.get(branchOf.get(id));
+        if (!groups.has(branch)) groups.set(branch, []);
+        groups.get(branch).push(id);
+      }
+      return [...groups].map(([branch, ids]) => ({ branch, ids }));
+    });
+    const preferences = branches.map(() => 0);
+    for (const ring of rings) {
+      const weights = ring.map(({ ids }) => ids.reduce((total, id) => total + padded.get(id), 0));
+      const total = weights.reduce((sum, weight) => sum + weight, 0);
+      ring.forEach(({ branch }, index) => { preferences[branch] += weights[index] / total; });
+    }
+    const shares = preferences.map(value => .35 / branches.length + .65 * value / rings.length);
+    const priorShares = [0];
+    for (const share of shares) priorShares.push(priorShares.at(-1) + share);
+    const radii = [0];
+    const angles = new Map([[root, 0]]);
+    for (const [index, groups] of rings.entries()) {
+      const level = index + 1;
+      const gaps = groups.map(({ ids }) => ids.map((id, i) =>
+        i && tree.parent.get(id) !== tree.parent.get(ids[i - 1]) ? gap : 0));
+      const size = (id, radius) => 2 * Math.asin(Math.min(1, padded.get(id) / radius));
+      const measure = radius => groups.map(({ ids }, g) => ids.reduce((total, id, i) =>
+        total + size(id, radius) + gaps[g][i] / radius, 0));
+      const available = usable - .24;
+      const fits = radius => measure(radius).reduce((sum, width) => sum + width, 0) <= available;
+      const depthGap = levelGap * (1 + 3 / (level ** 1.5));
+      let low = radii[index] + thickness[index] + thickness[level] + depthGap;
+      if (level === 1 && levels[2]) {
+        const nextWidth = levels[2].reduce((total, id) => total + 2 * padded.get(id), 0);
+        low = Math.max(low, .38 * nextWidth / available);
+      }
+      let high = low;
+      while (!fits(high)) high *= 2;
+      for (let iteration = 0; iteration < 20 && high - low > .015; iteration++) {
+        const middle = (high + low) / 2;
+        if (fits(middle)) high = middle;
+        else low = middle;
+      }
+      radii[level] = high;
+
+      const widths = measure(high);
+      const spare = usable - widths.reduce((sum, width) => sum + width, 0);
+      let used = 0;
+      for (const [g, { branch, ids }] of groups.entries()) {
+        const start = seam + branchGap * (branch + .5) + spare * priorShares[branch] + used;
+        const room = spare * shares[branch];
+        const center = start + (widths[g] + room) / 2;
+        let offset = 0, next = start;
+        for (const [i, id] of ids.entries()) {
+          const width = size(id, high);
+          const earliest = next + gaps[g][i] / high + width / 2;
+          const target = level === 1 ? center : angles.get(tree.parent.get(id));
+          // Slide the ordered nodes toward their parents without spending the same gap twice.
+          offset = Math.max(offset, Math.min(room, target - earliest));
+          angles.set(id, earliest + offset);
+          next = earliest + width / 2;
+        }
+        used += widths[g];
+      }
+    }
+
+    return new Map(order.map(id => {
+      const angle = angles.get(id);
+      const radius = radii[tree.depth.get(id)];
+      const { w, h } = tree.nodes.get(id);
+      return [id, { x: radius * Math.cos(angle) - w / 2, y: radius * Math.sin(angle) - h / 2 }];
+    }));
+  }
+
+  function radialPositions(graph) {
+    const tree = hierarchy(graph);
+    const rowGap = Math.max(12, graph.settings?.nodeGap ?? 44);
+    const levelGap = Math.max(24, graph.settings?.levelGap ?? 96);
+    const gutter = Math.max(85, levelGap * 2);
+    const measure = positions => {
+      const rect = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+      for (const [id, { x, y }] of positions) {
+        const { w, h } = tree.nodes.get(id);
+        rect.left = Math.min(rect.left, x);
+        rect.right = Math.max(rect.right, x + w);
+        rect.top = Math.min(rect.top, y);
+        rect.bottom = Math.max(rect.bottom, y + h);
+      }
+      return rect;
+    };
+    const parts = tree.roots.map(root => {
+      const positions = radialTree(tree, root, rowGap, levelGap);
+      return { root, positions, bounds: measure(positions) };
+    }).sort((a, b) => b.positions.size - a.positions.size);
+    if (!parts.length || parts[0].positions.size === 1) return new Map();
+    const [main, ...others] = parts;
+    const root = tree.nodes.get(main.root);
+    const centerX = root.x + root.w / 2;
+    const centerY = root.y + root.h / 2;
+    const positions = new Map();
+    const place = (component, x, y) => {
+      for (const [id, point] of component.positions) positions.set(id, { x: x + point.x, y: y + point.y });
+    };
+    place(main, centerX, centerY);
+    const left = centerX + main.bounds.left;
+    const right = centerX + main.bounds.right;
+    let x = left, y = centerY + main.bounds.bottom + gutter, height = 0;
+    for (const part of others) {
+      const width = part.bounds.right - part.bounds.left;
+      if (x > left && x + width > right) { x = left; y += height + gutter; height = 0; }
+      place(part, x - part.bounds.left, y - part.bounds.top);
+      x += width + gutter;
+      height = Math.max(height, part.bounds.bottom - part.bounds.top);
+    }
+    return positions;
+  }
+
   function nodeRect(node) {
     const angle = Number(node.style?.angle) || 0;
     if (!angle) return { id: node.id, x: node.x, y: node.y, right: node.x + node.w, bottom: node.y + node.h };
@@ -346,13 +486,12 @@
 
     let positions = new Map();
     if (arrange) {
-      const sorted = movable.map(node => bounds.get(node.id)).sort((a, b) => a.y - b.y || a.x - b.x);
-      let left = Infinity;
-      for (const rect of sorted) left = Math.min(left, rect.x);
-      const boxes = sorted.map(rect => ({ id: rect.id, w: rect.right - rect.x, h: rect.bottom - rect.y }));
-      const edges = graph.edges.filter(edge => moving.has(edge.from) && moving.has(edge.to))
-        .sort((a, b) => middleY(bounds.get(a.to)) - middleY(bounds.get(b.to)));
-      positions = branchPositions({ nodes: boxes, edges, settings: graph.settings }, left, sorted[0].y);
+      const boxes = movable.map(node => {
+        const { id, x, y, right, bottom } = bounds.get(node.id);
+        return { id, x, y, w: right - x, h: bottom - y };
+      });
+      const edges = graph.edges.filter(edge => moving.has(edge.from) && moving.has(edge.to));
+      positions = radialPositions({ nodes: boxes, edges, settings: graph.settings });
     }
 
     const onCanvas = [];
