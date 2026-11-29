@@ -11,6 +11,22 @@
   const normalize = value => String(value ?? '').normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '');
   const terms = value => normalize(value).match(tokenPattern) || [];
   const canonical = value => terms(value).join(' ');
+  const topicGroups = [
+    [['horror', 'horror fiction', 'supernatural horror', 'gothic horror', 'haunting', 'spooky', 'scary'],
+      'witch witches witchcraft ghost ghosts haunt haunted haunting curse cursed curses occult demon demons possession wraith wraiths undead horror nightmare nightmares'],
+    [['folklore', 'mythology', 'fantasy creatures', 'mythical creatures'],
+      'folklore myth mythical legend legends witch witches ghost ghosts spirit spirits dragon dragons troll trolls elf elves giant giants fae fairy fairies werewolf werewolves vampire vampires'],
+    [['witchcraft', 'sorcery', 'occult magic'],
+      'witch witches witchcraft sorcery wizard wizards spell spells occult hex hexes curse curses cursed ritual rituals enchantment enchantments coven covens potion potions'],
+  ].map(([queries, concepts]) => ({ queries: new Set(queries), concepts: new Set(terms(concepts)) }));
+
+  function topicEvidence(query) {
+    const key = canonical(query);
+    const topic = topicGroups.find(({ queries }) => queries.has(key));
+    if (!topic) return null;
+    const contains = text => terms(text).some(word => topic.concepts.has(word));
+    return (label, passage) => contains(label) ? .1 : contains(passage) ? .055 : 0;
+  }
 
   function plan(raw, mode = 'any') {
     const query = String(raw ?? '');
@@ -321,5 +337,5 @@
     return { query, regex, display };
   }
 
-  globalThis.LGFSearch = { create, plan };
+  globalThis.LGFSearch = { create, plan, topicEvidence };
 })();

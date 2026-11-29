@@ -860,6 +860,14 @@
     signal.throwIfAborted();
     const passages = searchPassages(corpus);
     const ranked = await engine.search(spec.query, passages.entries, { signal });
+    const evidence = window.LGFSearch.topicEvidence(spec.query);
+    if (evidence) {
+      for (const row of ranked) {
+        const passage = passages.byId.get(row.id);
+        if (passage) row.score += evidence(corpus.byId.get(passage.id)?.label, passage.preview);
+      }
+      ranked.sort((left, right) => right.score - left.score);
+    }
     const seen = new Set(lexical.results.map(result => result.id));
     const results = [];
     for (const row of ranked) {
