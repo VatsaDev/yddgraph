@@ -740,9 +740,26 @@
     return Array.isArray(value) ? value.join(' ') : String(value ?? '');
   }
 
+  function queryCenter(model, encode) {
+    const sample = [...model.vocab.keys()].filter(word => !model.stops.has(word))
+      .map(word => ({ word, order: hash(`calibration-sample/1/${word}`) }))
+      .sort((left, right) => left.order - right.order || left.word.localeCompare(right.word)).slice(0, 96);
+    const center = new Float64Array(model.tokenDim);
+    let count = 0;
+    for (const { word } of sample) {
+      const vector = encode(tokenize(word, 1, model));
+      if (vector.length !== center.length) continue;
+      for (let i = 0; i < center.length; i++) center[i] += vector[i];
+      count++;
+    }
+    if (!count) return null;
+    return center.map(sum => .5 * sum / count);
+  }
+
   async function createLocal(options) {
     const model = decodeModel(await loadArtifact(options));
     const encode = makeEncoder(model);
+    const center = options.calibration === false ? null : queryCenter(model, encode);
     let gpu = options.webgpu === false ? null : await openWebGPU(model);
     const cache = new Map();
     let cacheBytes = 0;
@@ -891,6 +908,8 @@
           const [q] = await encodeBatch([tokens], current);
           const entries = await collect(candidates || [], current);
           if (!entries.length) return [];
+          // Remove the encoder's common direction before ranking, using the same GPU and CPU dot products.
+          if (center) for (let i = 0; i < q.length; i++) q[i] -= center[i % center.length];
           const scores = await scoresFor(q, entries, current);
           const results = entries.map(({ id }, index) => ({ id, score: scores[index] }));
           results.sort((a, b) => b.score - a.score);
@@ -961,7 +980,8 @@
     const timeout = setTimeout(() => close(new Error('The semantic search worker did not start.')), 12000);
     let modelInfo;
     try {
-      modelInfo = await rpc('init', [{ model: options.model, modelURL: options.modelURL, webgpu: options.webgpu }]);
+      modelInfo = await rpc('init', [{ model: options.model, modelURL: options.modelURL, webgpu: options.webgpu,
+        calibration: options.calibration }]);
     } catch (error) {
       close(error);
       throw error;
