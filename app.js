@@ -516,13 +516,14 @@
       const detail = result.image && !result.hit && !result.preview
         ? { path: entry.context }
         : corpus.index.display(result);
+      const imageURL = result.image?.url || (entry.kind === 'image' ? imageData(tree.nodes.get(result.id)?.assetId) : '');
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'search-result outline-label';
       button.dataset.nodeId = result.id;
       button.title = detail.path ? `${detail.path} › ${entry.label}` : entry.label;
-      const copy = result.image ? document.createElement('span') : button;
-      if (result.image) {
+      const copy = imageURL ? document.createElement('span') : button;
+      if (imageURL) {
         button.classList.add('has-image');
         copy.className = 'search-result-copy';
         const thumbnail = document.createElement('img');
@@ -530,7 +531,7 @@
         thumbnail.alt = '';
         thumbnail.loading = 'lazy';
         thumbnail.decoding = 'async';
-        thumbnail.src = result.image.url;
+        thumbnail.src = imageURL;
         button.append(thumbnail, copy);
       }
       copy.append(labelFragment(entry.label, 'search-result-label', detail.labelHit));
