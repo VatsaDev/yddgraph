@@ -4,7 +4,7 @@
   const BACKGROUND = "#ffffff";
   const ACCENT = "#6354a7";
   const LIGHT_ACCENT = "#b7a7fa";
-  const MIN = .0125;
+  const MIN = .0001;
   const MAX = 5;
   const ZERO = { x: 0, y: 0 };
   const palette = {
@@ -90,7 +90,23 @@
     return mix(mix(sa, ab, t), mix(ab, be, t), t);
   }
 
-  function buildRoute(edge, byId) {
+  function fanOut(start, end) {
+    if (!start.fanDistance || start.horizontal !== end.horizontal || !end.lead) return null;
+    const axis = start.horizontal ? "x" : "y";
+    const cross = start.horizontal ? "y" : "x";
+    const direction = Math.sign(start.lead[axis] - start[axis]);
+    if ((end[axis] - start[axis]) * direction < start.fanDistance + 8 ||
+      Math.sign(end.lead[axis] - end[axis]) === direction) return null;
+    // Siblings share a cross-section, so their curves stay in port order through the fan.
+    const reach = start.fanDistance * direction;
+    const endOfFan = { [axis]: start[axis] + reach, [cross]: end[cross] };
+    if (Math.abs(start[cross] - end[cross]) < 1) return [start, end];
+    const curve = [start, { ...start, [axis]: start[axis] + reach * .47 },
+      { ...endOfFan, [axis]: start[axis] + reach * .53 }, endOfFan];
+    return [start, ...Array.from({ length: 11 }, (_, index) => cubicPoint(curve, (index + 1) / 11)), end];
+  }
+
+  function buildRoute(edge, byId, routing) {
     const from = byId.get(edge.from);
     const to = byId.get(edge.to);
     const imported = edge.points?.length > 1;
@@ -99,18 +115,22 @@
     const last = imported ? edge.points.at(-1) : edge.freeTo;
     const fromCenter = from ? center(from) : first || last || ZERO;
     const toCenter = to ? center(to) : last || first || ZERO;
-    const start = from ? endpoint(from, edge.anchors?.from, toCenter) : first || fromCenter;
-    const end = to ? endpoint(to, edge.anchors?.to, fromCenter) : last || toCenter;
+    const ports = routing?.ports(edge) || {};
+    const start = from ? (ports.fanStart || !edge.anchors?.from ? ports.start : null) || endpoint(from, edge.anchors?.from, toCenter) : first || fromCenter;
+    const end = to ? (ports.fanEnd || !edge.anchors?.to ? ports.end : null) || endpoint(to, edge.anchors?.to, fromCenter) : last || toCenter;
     let points;
     let curve = false;
     if (imported) {
-      points = [edge.anchors?.from ? start : first, ...edge.points.slice(1, -1), edge.anchors?.to ? end : last];
+      points = [edge.anchors?.from || ports.fanStart ? start : first,
+        ...edge.points.slice(1, -1), edge.anchors?.to || ports.fanEnd ? end : last];
     } else if (edge.waypoints?.length) {
       points = [start, ...edge.waypoints, end];
+    } else if (from !== to && (points = fanOut(start, end))) {
+      curve = false;
     } else {
       const dx = end.x - start.x;
       const dy = end.y - start.y;
-      const shift = clamp(Math.hypot(dx, dy) * (edge.kind === "link" ? .6 : .48), 16, 210);
+      const shift = clamp(Math.hypot(dx, dy) * .48, 10, 210);
       if (from && from === to) {
         const loop = Math.max(48, from.h / 2);
         points = [
@@ -119,18 +139,42 @@
           { x: from.x + from.w + loop, y: from.y + from.h + loop },
           { x: from.x + from.w, y: from.y + from.h * .65 },
         ];
-      } else if ((start.horizontal ?? end.horizontal) !== false) {
-        const direction = Math.sign(dx) || 1;
-        points = [start, { x: start.x + shift * direction, y: start.y },
-          { x: end.x - shift * direction, y: end.y }, end];
       } else {
-        const direction = Math.sign(dy) || 1;
-        points = [start, { x: start.x, y: start.y + shift * direction },
-          { x: end.x, y: end.y - shift * direction }, end];
+        const sameAxis = start.horizontal === end.horizontal;
+        const bend = sameAxis ? Math.min(shift, Math.max(2, Math.abs(start.horizontal ? dx : dy) * .49)) : shift;
+        const control = (point, other) => {
+          if (point.lead) return {
+            x: point.x + Math.sign(point.lead.x - point.x) * bend,
+            y: point.y + Math.sign(point.lead.y - point.y) * bend,
+          };
+          if (point.horizontal ?? other.horizontal ?? true) return { x: point.x + (Math.sign(other.x - point.x) || 1) * bend, y: point.y };
+          return { x: point.x, y: point.y + (Math.sign(other.y - point.y) || 1) * bend };
+        };
+        points = [start, control(start, end), control(end, start), end];
       }
       curve = true;
     }
-    return { edge, from, to, points, curve, bounds: pointBounds(points) };
+    const detour = routing?.route(edge, points, curve);
+    const path = detour || { points, curve };
+    return { edge, from, to, ...path, rerouted: Boolean(detour && detour.points !== points), bounds: pointBounds(path.points) };
+  }
+
+  function routeMiddle(points, curve) {
+    if (curve) return cubicPoint(points, .5);
+    let length = 0;
+    const segments = [];
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      const distance = Math.hypot(b.x - a.x, b.y - a.y);
+      segments.push(distance);
+      length += distance;
+    }
+    let remaining = length / 2;
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i] > 0 && remaining <= segments[i]) return mix(points[i], points[i + 1], remaining / segments[i]);
+      remaining -= segments[i];
+    }
+    return points[0];
   }
 
   function shiftRoute(points, sourceDelta, targetDelta, withEndpoints) {
@@ -311,6 +355,8 @@
       this.hidden = new Set();
       this.tool = "select";
       this.images = new Map();
+      this.textLayouts = new WeakMap();
+      this.hoverNodeId = null;
       this.width = 0;
       this.height = 0;
       this.touches = new Map();
@@ -322,10 +368,12 @@
       this.listen(canvas, "pointermove", (event) => this.pointerMove(event));
       this.listen(canvas, "pointerup", (event) => this.pointerUp(event));
       this.listen(canvas, "pointercancel", (event) => this.pointerUp(event, true));
-      this.listen(canvas, "pointerleave", () => {
+      this.listen(canvas, "pointerleave", (event) => {
         if (!this.drag) {
           this.hover = null;
           this.hoverGrip = null;
+          if (!event.relatedTarget?.closest?.("[data-canvas-hover-add]")) this.setNodeHover(null);
+          this.syncCursor();
           this.draw();
         }
       });
@@ -333,8 +381,9 @@
       this.listen(canvas, "dblclick", (event) => this.doubleClick(event));
       this.listen(canvas, "wheel", (event) => this.wheel(event), { passive: false });
       this.listen(window, "keydown", (event) => {
-        if (event.code === "Space" && !event.target?.closest?.("input,textarea,select,button,[contenteditable]")) {
+        if (event.code === "Space" && !event.target?.closest?.("input,textarea,select,button,summary,a,[contenteditable]")) {
           this.space = true;
+          this.clearNodeHover();
           event.preventDefault();
           this.syncCursor();
         }
@@ -343,7 +392,10 @@
       this.listen(window, "keyup", (event) => {
         if (event.code === "Space") this.releaseSpace();
       });
-      this.listen(window, "blur", () => this.releaseSpace());
+      this.listen(window, "blur", () => {
+        this.releaseSpace();
+        this.clearNodeHover();
+      });
       this.draw();
     }
 
@@ -369,6 +421,7 @@
       if (this.graph.assets !== graph.assets) this.images.clear();
       this.graph = graph;
       this.byId = new Map(graph.nodes.map((node) => [node.id, node]));
+      if (this.hoverNodeId != null && !this.byId.has(this.hoverNodeId)) this.clearNodeHover();
       this.geometryDirty = true;
       if (viewport && typeof viewport === "object") this.setViewport(viewport);
       if (viewport === true && graph.viewport) this.setViewport(graph.viewport);
@@ -397,6 +450,7 @@
 
     setHidden(ids) {
       this.hidden = ids instanceof Set ? ids : new Set(ids || []);
+      if (this.hidden.has(this.hoverNodeId)) this.clearNodeHover();
       this.geometryDirty = true;
       this.draw();
     }
@@ -406,15 +460,33 @@
       this.draw();
     }
 
+    setEditingNode(id) {
+      this.editingNode = id;
+      this.draw();
+    }
+
     setTool(tool) {
       if (tool !== this.tool) this.cancelConnection();
       this.tool = tool;
+      if (tool !== "select") this.clearNodeHover();
       this.syncCursor();
       this.draw();
     }
 
     getViewport() {
       return { ...this.camera };
+    }
+
+    nodeScreenRect(id) {
+      const node = this.byId.get(id);
+      if (!node || this.hidden.has(id)) return null;
+      const bounds = nodeBounds(node);
+      const { x, y, zoom } = this.camera;
+      const left = bounds.left * zoom + x;
+      const top = bounds.top * zoom + y;
+      const right = bounds.right * zoom + x;
+      const bottom = bounds.bottom * zoom + y;
+      return { x: left, y: top, left, top, right, bottom, width: right - left, height: bottom - top };
     }
 
     setViewport(viewport) {
@@ -439,9 +511,9 @@
           this.edgesByNode.get(id).push(edge);
         }
       }
-      this.routes = this.graph.edges
-        .filter((edge) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to))
-        .map((edge) => buildRoute(edge, this.byId)).filter(Boolean);
+      const visibleEdges = this.graph.edges.filter((edge) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to));
+      this.routing = window.LGFRoutes.create(visibleEdges, this.nodesWithBounds);
+      this.routes = visibleEdges.map((edge) => buildRoute(edge, this.byId, this.routing)).filter(Boolean);
       this.routeById = new Map(this.routes.map((route) => [route.edge.id, route]));
       this.drawList = [...this.routes, ...this.nodesWithBounds];
       if (this.graph.extras?.source === "excalidraw") {
@@ -511,7 +583,12 @@
         shiftRoute(edge.points, startDelta, endDelta, true);
         shiftRoute(edge.waypoints, startDelta, endDelta, false);
         const route = this.routeById.get(edge.id);
-        if (route) Object.assign(route, buildRoute(edge, this.byId));
+        if (route) {
+          const preview = buildRoute(edge, this.byId);
+          if (!preview) continue;
+          const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve, true, node.id);
+          Object.assign(route, { ...preview, clips, rounded: undefined });
+        }
       }
       this.draw();
     }
@@ -523,26 +600,43 @@
       if (!canvas) return;
       this.mapObserver = new ResizeObserver(() => this.draw());
       this.mapObserver.observe(canvas);
-      const navigate = (event) => {
-        if (!this.mapTransform) return;
+      let drag;
+      const mapPoint = (event) => {
+        if (!this.mapTransform || !this.fullBounds) return null;
         const rect = canvas.getBoundingClientRect();
         const { x, y, scale } = this.mapTransform;
-        const world = { x: (event.clientX - rect.left - x) / scale, y: (event.clientY - rect.top - y) / scale };
-        this.setViewport({ x: this.width / 2 - world.x * this.camera.zoom,
-          y: this.height / 2 - world.y * this.camera.zoom, zoom: this.camera.zoom });
+        return { x: (event.clientX - rect.left - x) / scale, y: (event.clientY - rect.top - y) / scale };
+      };
+      const navigate = (world, offset) => {
+        const { zoom } = this.camera;
+        this.setViewport({ x: this.width / 2 - (world.x + offset.x) * zoom,
+          y: this.height / 2 - (world.y + offset.y) * zoom, zoom });
       };
       const start = (event) => {
+        if (event.button !== 0 || drag) return;
+        const world = mapPoint(event);
+        if (!world) return;
+        const { left, top, right, bottom } = cameraBounds(this.camera, this.width, this.height);
+        const inside = world.x >= left && world.x <= right && world.y >= top && world.y <= bottom;
+        const offset = inside ? { x: (left + right) / 2 - world.x, y: (top + bottom) / 2 - world.y } : ZERO;
+        drag = { pointerId: event.pointerId, offset };
         canvas.setPointerCapture(event.pointerId);
-        navigate(event);
+        if (!inside) navigate(world, offset);
+        event.preventDefault();
       };
       const move = (event) => {
-        if (canvas.hasPointerCapture(event.pointerId)) navigate(event);
+        if (drag?.pointerId !== event.pointerId) return;
+        const world = mapPoint(event);
+        if (world) navigate(world, drag.offset);
       };
-      canvas.addEventListener("pointerdown", start);
-      canvas.addEventListener("pointermove", move);
+      const end = (event) => {
+        if (drag?.pointerId === event.pointerId) drag = null;
+      };
+      const listeners = [["pointerdown", start], ["pointermove", move], ["pointerup", end],
+        ["pointercancel", end], ["lostpointercapture", end]];
+      for (const [type, handler] of listeners) canvas.addEventListener(type, handler);
       this.mapListener = () => {
-        canvas.removeEventListener("pointerdown", start);
-        canvas.removeEventListener("pointermove", move);
+        for (const [type, handler] of listeners) canvas.removeEventListener(type, handler);
       };
       this.draw();
     }
@@ -554,6 +648,36 @@
     pointerPosition(event) {
       const rect = this.canvas.getBoundingClientRect();
       return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    }
+
+    setNodeHover(id) {
+      if (id === this.hoverNodeId) return;
+      this.hoverNodeId = id;
+      this.callbacks.onHoverNode?.(id);
+    }
+
+    clearNodeHover() {
+      this.hover = null;
+      this.hoverGrip = null;
+      this.setNodeHover(null);
+      this.syncCursor();
+      this.draw();
+    }
+
+    updateNodeHover(screen, event) {
+      if (this.tool !== "select" || this.space || event.pointerType === "touch") {
+        this.setNodeHover(null);
+        return;
+      }
+      if (this.hover) {
+        this.setNodeHover(this.hover.id);
+        return;
+      }
+      const previous = this.nodeScreenRect(this.hoverNodeId);
+      const gap = 12;
+      const nearButton = previous && Math.abs(screen.x - previous.right) <= gap &&
+        Math.abs(screen.y - previous.top) <= gap;
+      if (!nearButton) this.setNodeHover(null);
     }
 
     hitNode(point) {
@@ -586,17 +710,23 @@
 
     hitEdge(point) {
       this.ensureGeometry();
-      const padding = 8 / this.camera.zoom;
+      const padding = 7 / this.camera.zoom;
       const area = { left: point.x - padding, right: point.x + padding, top: point.y - padding, bottom: point.y + padding };
+      let nearest = null;
+      let distance = padding;
       for (let i = this.routes.length - 1; i >= 0; i--) {
         const route = this.routes[i];
         if (!intersects(route.bounds, area)) continue;
+        if (route.clips?.some((box) => point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom)) continue;
         const points = route.curve ? Array.from({ length: 17 }, (_, index) => cubicPoint(route.points, index / 16)) : route.points;
         for (let j = 1; j < points.length; j++) {
-          if (distanceToLine(point, points[j - 1], points[j]) <= padding) return route.edge;
+          const offset = distanceToLine(point, points[j - 1], points[j]);
+          if (offset >= distance) continue;
+          nearest = route.edge;
+          distance = offset;
         }
       }
-      return null;
+      return nearest;
     }
 
     nodeGrip(node) {
@@ -608,18 +738,24 @@
     hitGrip(point) {
       if (this.selection?.kind !== "node" || this.tool === "node" || this.tool === "pan") return null;
       const node = this.byId.get(this.selection.id);
-      if (!node || this.hidden.has(node.id) || node.w * this.camera.zoom < 18) return null;
+      if (!node || this.editingNode === node.id || this.hidden.has(node.id) || node.w * this.camera.zoom < 18) return null;
       const grip = this.nodeGrip(node);
-      return Math.hypot(grip.x - point.x, grip.y - point.y) <= 11 / this.camera.zoom ? node : null;
+      return Math.hypot(grip.x - point.x, grip.y - point.y) <= 7 / this.camera.zoom ? node : null;
     }
 
     edgeGrips(route) {
       if (!route) return [];
       const { points, edge } = route;
+      if (route.rerouted) {
+        const index = Math.max(1, Math.floor(points.length / 2));
+        return [{ point: points[0], index: 0, routePoints: points },
+          { point: points.length > 2 ? points[index] : routeMiddle(points, false), index, routePoints: points },
+          { point: points.at(-1), index: points.length - 1, routePoints: points }];
+      }
       if (edge.points?.length > 2 || edge.waypoints?.length) return points.map((point, index) => ({ point, index }));
       return [
         { point: points[0], index: 0 },
-        { point: route.curve ? cubicPoint(points, .5) : mix(points[0], points.at(-1), .5), index: 1 },
+        { point: routeMiddle(points, route.curve), index: 1 },
         { point: points.at(-1), index: 2 },
       ];
     }
@@ -629,9 +765,16 @@
       this.ensureGeometry();
       const route = this.routeById.get(this.selection.id);
       const handles = this.edgeGrips(route);
-      const grip = handles.find(({ point: p }) => Math.hypot(p.x - point.x, p.y - point.y) <= 10 / this.camera.zoom);
+      let grip;
+      let distance = 8 / this.camera.zoom;
+      for (const item of handles) {
+        const offset = Math.hypot(item.point.x - point.x, item.point.y - point.y);
+        if (offset >= distance) continue;
+        grip = item;
+        distance = offset;
+      }
       if (!grip) return null;
-      const side = grip.index === 0 ? "from" : grip.index === handles.length - 1 ? "to" : null;
+      const side = grip === handles[0] ? "from" : grip === handles.at(-1) ? "to" : null;
       return { edge: route.edge, grip, side };
     }
 
@@ -656,15 +799,18 @@
     pointerDown(event) {
       const screen = this.pointerPosition(event);
       if (event.pointerType === "touch") {
+        if (this.touches.size >= 2) return;
         this.touches.set(event.pointerId, screen);
         if (this.touches.size === 2) {
           const [first, second] = this.touches.values();
           const middle = mix(first, second, .5);
           if (this.drag?.changed) this.callbacks.onChange?.();
           this.cancelConnection();
+          this.guides = null;
           this.drag = { type: "pinch", zoom: this.camera.zoom, origin: this.toWorld(middle),
             distance: Math.hypot(first.x - second.x, first.y - second.y) };
           this.canvas.setPointerCapture(event.pointerId);
+          event.preventDefault();
           return;
         }
       }
@@ -704,7 +850,7 @@
       const screen = this.pointerPosition(event);
       if (this.touches.has(event.pointerId)) this.touches.set(event.pointerId, screen);
       if (this.drag?.type === "pinch") {
-        if (this.touches.size < 2) return;
+        if (!this.touches.has(event.pointerId) || this.touches.size < 2) return;
         const [first, second] = this.touches.values();
         const middle = mix(first, second, .5);
         const distance = Math.hypot(first.x - second.x, first.y - second.y);
@@ -718,6 +864,7 @@
         const previousGrip = this.hoverGrip;
         this.hover = this.hitNode(point);
         this.hoverGrip = this.hitGrip(point) || this.hitEdgeGrip(point);
+        this.updateNodeHover(screen, event);
         if (this.connection) {
           this.connection.point = point;
           this.connection.target = this.hover?.id;
@@ -732,6 +879,7 @@
       const dx = screen.x - drag.screen.x;
       const dy = screen.y - drag.screen.y;
       if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+      if (!drag.moved) this.setNodeHover(null);
       drag.moved = true;
       if (drag.type === "pan") {
         this.setViewport({ x: drag.camera.x + dx, y: drag.camera.y + dy, zoom: drag.camera.zoom });
@@ -757,9 +905,14 @@
     }
 
     pointerUp(event, cancelled = false) {
-      this.touches.delete(event.pointerId);
+      const trackedTouch = this.touches.delete(event.pointerId);
       if (this.drag?.type === "pinch") {
-        this.drag = null;
+        if (!trackedTouch) return;
+        const remaining = this.touches.entries().next().value;
+        this.drag = remaining ? { type: "pan", pointerId: remaining[0], screen: remaining[1],
+          camera: { ...this.camera }, moved: true } : null;
+        this.syncCursor();
+        this.draw();
         return;
       }
       if (!this.drag || this.drag.pointerId !== event.pointerId) return;
@@ -789,12 +942,22 @@
           this.cancelConnection();
         }
       }
+      if (!cancelled && this.tool === "select" && !this.connection && event.pointerType !== "touch") {
+        this.hover = this.hitNode(point);
+        this.updateNodeHover(this.pointerPosition(event), event);
+      }
       this.syncCursor();
       this.draw();
     }
 
     moveEdgeGrip(drag, point) {
       const { edge, grip, side } = drag;
+      if (grip.routePoints && !drag.materialized) {
+        edge.points = grip.routePoints.map(({ x, y }) => ({ x, y }));
+        delete edge.waypoints;
+        delete edge.anchors;
+        drag.materialized = true;
+      }
       if (side) {
         edge[side] = null;
         if (edge.anchors) delete edge.anchors[side];
@@ -807,7 +970,14 @@
         edge.waypoints ??= [];
         edge.waypoints[grip.index - 1] = point;
       }
-      this.geometryDirty = true;
+      const route = this.routeById.get(edge.id);
+      const preview = route && buildRoute(edge, this.byId);
+      if (preview) {
+        const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve);
+        Object.assign(route, { ...preview, clips, rounded: undefined });
+      } else {
+        this.geometryDirty = true;
+      }
       this.draw();
     }
 
@@ -849,12 +1019,14 @@
 
     wheel(event) {
       event.preventDefault();
-      const delta = event.deltaY * (event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 360 : 1);
-      if (event.shiftKey && !event.ctrlKey) {
-        this.setViewport({ ...this.camera, x: this.camera.x - (event.deltaX || delta) });
+      const unit = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 360 : 1;
+      const dx = event.deltaX * unit;
+      const dy = event.deltaY * unit;
+      if (!event.ctrlKey && (event.shiftKey || Math.abs(dx) > Math.abs(dy))) {
+        this.setViewport({ ...this.camera, x: this.camera.x - (dx || dy), y: this.camera.y - (event.shiftKey ? 0 : dy) });
         return;
       }
-      this.zoomBy(Math.exp(-clamp(delta, -160, 160) * .0024), this.pointerPosition(event));
+      if (dy) this.zoomBy(Math.exp(-clamp(dy, -160, 160) * .0024), this.pointerPosition(event));
     }
 
     gridSize() {
@@ -963,7 +1135,7 @@
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
       const style = node.style || {};
-      const selected = this.selection?.kind === "node" && this.selection.id === node.id;
+      const selected = this.selection?.kind === "node" && this.selection.id === node.id && this.editingNode !== node.id;
       const target = this.connection?.target === node.id && this.connection.from !== node.id;
       const imported = node.kind === "image" || Boolean(node.source) ||
         (node.style && !["node", "branch", "root", "card"].includes(node.kind));
@@ -1001,28 +1173,45 @@
       ctx.lineWidth = (highlighted ? 1.35 : .75) / zoom;
       ctx.stroke();
       ctx.globalAlpha = 1;
-      if (node.h * zoom < 15 || node.w * zoom < 28) return;
-      const left = 12;
+      const left = Math.min(12, node.w * .15);
       const available = node.w - left * 2;
-      if (available < 10) return;
-      const hasBody = Boolean(node.body && node.h >= 55 && node.h * zoom >= 36);
       const size = root ? 16 : 14;
       const lineHeight = size + 3;
-      ctx.font = (root ? "600 " : branch ? "550 " : "400 ") + size + "px system-ui, sans-serif";
-      const titleLines = wrap(ctx, node.label || "Untitled", available, Math.max(1, Math.floor((node.h - 15) / lineHeight)));
-      const showBody = hasBody && titleLines.length === 1;
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = light ? "#25252c" : "#edeef2";
+      const titleFont = (root ? "600 " : branch ? "550 " : "400 ") + size + "px system-ui, sans-serif";
+      const noteFont = "11px system-ui, sans-serif";
+      const noteLineHeight = 14;
+      const gap = 3;
+      let layout = this.textLayouts.get(node);
+      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== node.w ||
+        layout?.height !== node.h || layout?.font !== titleFont) {
+        const contentHeight = node.h - Math.min(12, node.h * .15);
+        const noteSpace = node.body && contentHeight >= lineHeight + noteLineHeight + gap ? noteLineHeight + gap : 0;
+        const titleLimit = Math.max(1, Math.floor((contentHeight - noteSpace) / lineHeight));
+        ctx.font = titleFont;
+        const titles = wrap(ctx, node.label || "Untitled", available, titleLimit);
+        const noteLimit = Math.floor((contentHeight - titles.length * lineHeight - gap) / noteLineHeight);
+        ctx.font = noteFont;
+        const notes = node.body && noteLimit > 0 ? wrap(ctx, node.body, available, noteLimit) : [];
+        layout = { label: node.label, body: node.body, width: node.w, height: node.h, font: titleFont, titles, notes };
+        this.textLayouts.set(node, layout);
+      }
       ctx.save();
       ctx.beginPath();
       ctx.rect(left, 0, available, node.h);
       ctx.clip();
-      const titleY = showBody ? middle - 8 : middle - (titleLines.length - 1) * lineHeight / 2;
-      titleLines.forEach((line, index) => ctx.fillText(line, left, titleY + index * lineHeight, available));
-      if (showBody) {
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.font = titleFont;
+      ctx.fillStyle = light ? "#25252c" : "#edeef2";
+      const titleHeight = layout.titles.length * lineHeight;
+      const textHeight = titleHeight + (layout.notes.length ? gap + layout.notes.length * noteLineHeight : 0);
+      const startY = middle - textHeight / 2;
+      layout.titles.forEach((line, index) => ctx.fillText(line, left, startY + (index + .5) * lineHeight, available));
+      if (layout.notes.length) {
         ctx.fillStyle = light ? "#646772" : "#a8aab7";
-        ctx.font = "11px system-ui, sans-serif";
-        ctx.fillText(String(node.body).split(/\r?\n/, 1)[0], left, middle + 10);
+        ctx.font = noteFont;
+        const noteY = startY + titleHeight + gap;
+        layout.notes.forEach((line, index) => ctx.fillText(line, left, noteY + (index + .5) * noteLineHeight, available));
       }
       ctx.restore();
     }
@@ -1059,18 +1248,28 @@
     paintImportedText(node, fallbackColor) {
       const ctx = this.ctx;
       const style = node.textStyle || node.style || {};
-      const size = Math.max(1, number(style.fontSize, 18));
-      if (size * this.camera.zoom < 4.5) return;
+      const size = number(style.fontSize, 18);
+      if (size <= 0) return;
       const textOnly = node.kind === "text";
       const align = style.textAlign || (textOnly ? "left" : "center");
       const lineHeight = size * number(style.lineHeight, 1.18);
       const inset = textOnly ? 0 : Math.min(8, node.w * .1);
       const color = style.strokeColor || fallbackColor;
-      const value = node.body ? node.label + "\n" + node.body : node.label;
       const source = node.textSource || (textOnly ? node.source : null);
-      const unchanged = value.replace(/\r\n/g, "\n").trim() === String(source?.originalText ?? source?.text ?? "").replace(/\r\n/g, "\n").trim();
-      ctx.font = size + "px Arial, system-ui, sans-serif";
-      const lines = unchanged && source?.text ? source.text.split(/\r?\n/) : wrap(ctx, value, Math.max(4, node.w - inset * 2));
+      const available = node.w - inset * 2;
+      const font = size + "px Arial, system-ui, sans-serif";
+      ctx.font = font;
+      let layout = this.textLayouts.get(node);
+      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== available ||
+        layout?.font !== font || layout?.source !== source) {
+        const value = node.body ? node.label + "\n" + node.body : String(node.label || "");
+        const original = String(source?.originalText ?? source?.text ?? "");
+        const unchanged = value.replace(/\r\n/g, "\n").trim() === original.replace(/\r\n/g, "\n").trim();
+        const lines = unchanged && source?.text ? String(source.text).split(/\r?\n/) : wrap(ctx, value, available);
+        layout = { label: node.label, body: node.body, width: available, font, source, lines };
+        this.textLayouts.set(node, layout);
+      }
+      const { lines } = layout;
       ctx.fillStyle = color;
       ctx.textBaseline = "top";
       ctx.textAlign = align;
@@ -1098,12 +1297,11 @@
       if (!image?.complete || !image.naturalWidth) {
         ctx.fillStyle = "#8c8e9a22";
         ctx.fillRect(0, 0, node.w, node.h);
-        if (node.w * this.camera.zoom > 69 && node.h * this.camera.zoom > 24) {
-          ctx.fillStyle = "#696b76";
-          ctx.font = Math.min(15, node.h / 3) + "px system-ui, sans-serif";
-          ctx.textBaseline = "middle";
-          ctx.fillText(node.label || "Image", 8, node.h / 2, Math.max(1, node.w - 16));
-        }
+        const inset = Math.min(8, node.w * .1);
+        ctx.fillStyle = "#696b76";
+        ctx.font = Math.min(15, node.h / 3) + "px system-ui, sans-serif";
+        ctx.textBaseline = "middle";
+        ctx.fillText(node.label || "Image", inset, node.h / 2, node.w - inset * 2);
         return;
       }
       const flip = node.style?.scale;
@@ -1125,11 +1323,22 @@
       const zoom = this.camera.zoom;
       const selected = this.selection?.kind === "edge" && this.selection.id === edge.id;
       const style = edge.style || {};
-      const imported = Boolean(edge.style || edge.points);
+      const imported = Boolean(edge.style || edge.source);
       const normalColor = light ? "#a2a6b1" : "#858793";
       const color = selected ? light ? ACCENT : LIGHT_ACCENT : style.strokeColor || edge.color || normalColor;
       const lineWidth = selected ? 1.7 / zoom : Math.max(.7 / zoom, number(style.strokeWidth, 1));
       ctx.save();
+      const movingNode = this.drag?.type === "node" && this.drag.moved ? this.boundsById.get(this.drag.node.id)?.bounds : null;
+      const mask = movingNode && intersects(route.bounds, movingNode) ? [...(route.clips || []), movingNode] : route.clips;
+      if (mask?.length) {
+        const view = cameraBounds(this.camera, this.width, this.height, 24);
+        for (const box of mask) {
+          ctx.beginPath();
+          ctx.rect(view.left, view.top, view.right - view.left, view.bottom - view.top);
+          ctx.rect(box.left, box.top, box.right - box.left, box.bottom - box.top);
+          ctx.clip("evenodd");
+        }
+      }
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;
       ctx.globalAlpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
@@ -1138,7 +1347,7 @@
       ctx.moveTo(points[0].x, points[0].y);
       if (curve) {
         ctx.bezierCurveTo(points[1].x, points[1].y, points[2].x, points[2].y, points[3].x, points[3].y);
-      } else if (style.roundness && points.length > 2 && !edge.source?.elbowed) {
+      } else if (route.rounded !== false && style.roundness && points.length > 2 && !edge.source?.elbowed) {
         for (let i = 1; i < points.length - 1; i++) {
           const before = mix(points[i], points[i - 1], .14);
           const after = mix(points[i], points[i + 1], .14);
@@ -1150,20 +1359,17 @@
         for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
       }
       ctx.stroke();
-      if (imported) {
-        const size = Math.max(7.5, lineWidth * 4.8);
-        arrow(ctx, style.startArrowhead, points[0], points[1], size, color, background);
-        arrow(ctx, style.endArrowhead, points.at(-1), points.at(-2), size, color, background);
-      }
-      if (edge.label && zoom > .19) this.paintEdgeLabel(route, background, light);
+      const size = Math.max(7.5, lineWidth * 4.8);
+      arrow(ctx, style.startArrowhead, points[0], points[1], size, color, background);
+      arrow(ctx, imported ? style.endArrowhead : "arrow", points.at(-1), points.at(-2), size, color, background);
+      if (edge.label) this.paintEdgeLabel(route, background, light);
       ctx.restore();
     }
 
     paintEdgeLabel(route, background, light) {
       const ctx = this.ctx;
       const { points, curve, edge } = route;
-      const mid = curve ? cubicPoint(points, .5) : points.length % 2 === 0 ?
-        mix(points[points.length / 2 - 1], points[points.length / 2], .5) : points[(points.length - 1) / 2];
+      const mid = routeMiddle(points, curve);
       const style = edge.textStyle || {};
       const size = number(style.fontSize, 12);
       const lineSize = size * number(style.lineHeight, 1.16);
@@ -1231,7 +1437,7 @@
       ctx.save();
       if (this.selection.kind === "node" && this.tool !== "node") {
         const node = this.byId.get(this.selection.id);
-        if (node && !this.hidden.has(node.id) && node.w * zoom >= 18) {
+        if (node && this.editingNode !== node.id && !this.hidden.has(node.id) && node.w * zoom >= 18) {
           const { x, y } = this.nodeGrip(node);
           const radius = 5 / zoom;
           ctx.lineWidth = 1.15 / zoom;
@@ -1242,11 +1448,9 @@
           ctx.fill();
           ctx.stroke();
           ctx.beginPath();
-          ctx.moveTo(x - 2.5 / zoom, y);
-          ctx.lineTo(x + 2.5 / zoom, y);
-          ctx.moveTo(x, y - 2.5 / zoom);
-          ctx.lineTo(x, y + 2.5 / zoom);
-          ctx.stroke();
+          ctx.fillStyle = accent;
+          ctx.arc(x, y, 1.45 / zoom, 0, 2 * Math.PI);
+          ctx.fill();
         }
       }
       if (this.selection.kind === "edge" && this.tool === "select") {
@@ -1254,9 +1458,9 @@
         ctx.fillStyle = background;
         ctx.strokeStyle = accent;
         ctx.lineWidth = 1.2 / zoom;
-        for (const { point: { x, y }, index } of handles) {
+        for (const [i, { point: { x, y } }] of handles.entries()) {
           ctx.beginPath();
-          if (index === 0 || index === handles.length - 1) ctx.arc(x, y, 4.5 / zoom, 0, 2 * Math.PI);
+          if (i === 0 || i === handles.length - 1) ctx.arc(x, y, 4.5 / zoom, 0, 2 * Math.PI);
           else ctx.rect(x - 3.5 / zoom, y - 3.5 / zoom, 7 / zoom, 7 / zoom);
           ctx.fill();
           ctx.stroke();

@@ -10,7 +10,7 @@
   const historyLimit = 70;
   const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const clone = value => globalThis.structuredClone ? structuredClone(value) : JSON.parse(JSON.stringify(value));
-  const isField = target => target instanceof HTMLElement && (target.matches('input, textarea, select, button') || target.isContentEditable);
+  const isField = target => target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable);
   const setText = (id, value) => { if ($(id)) $(id).textContent = value; };
   const setValue = (id, value) => { if ($(id) && document.activeElement !== $(id)) $(id).value = value ?? ''; };
   const hide = (id, hidden) => { if ($(id)) $(id).hidden = hidden; };
@@ -37,6 +37,7 @@
   let inlineEdit;
   let contextMenu;
   let generateSource;
+  let hoveredNodeId;
 
   const canvas = new window.LGFCanvas($('graphCanvas'), {
     onSelect: (id, kind) => select(id, kind),
@@ -51,9 +52,15 @@
       scheduleSave();
     },
     onViewport: viewport => {
-      setText('zoomValue', `${Math.round(viewport.zoom * 100)}%`);
+      const percent = viewport.zoom * 100;
+      setText('zoomValue', `${Number(percent.toFixed(percent < 1 ? 2 : percent < 10 ? 1 : 0))}%`);
       if (inlineEdit) placeInlineEditor(viewport);
+      if (hoveredNodeId != null) positionHoverChild();
       scheduleSave();
+    },
+    onHoverNode: id => {
+      hoveredNodeId = id;
+      positionHoverChild();
     },
     onTool: value => setTool(value),
     onContext: openContextMenu,
@@ -185,6 +192,7 @@
     canvas.setSelection(selection.id, selection.kind);
     if (canvas.setHidden) canvas.setHidden(wantedHidden());
     else canvas.setCollapsed(collapsed);
+    positionHoverChild();
     renderOutline();
     renderProperties();
     hide('emptyCanvas', graph.nodes.length > 0 || graph.edges.length > 0);
@@ -357,6 +365,7 @@
     }
     hide(panel, !open);
     $(toggle)?.setAttribute('aria-expanded', String(open));
+    if (hoveredNodeId != null) positionHoverChild();
   }
 
   function setTool(value) {
@@ -369,6 +378,24 @@
     }
     $('addNodeButton')?.classList.toggle('active', value === 'node');
     if (value === 'connect') status('Choose the start and end nodes, or drag from a connection handle.');
+    positionHoverChild();
+  }
+
+  function positionHoverChild() {
+    const button = $('hoverChildButton');
+    if (!button) return;
+    const rect = tool === 'select' && hoveredNodeId != null ? canvas.nodeScreenRect(hoveredNodeId) : null;
+    const stage = $('stage');
+    const width = stage.clientWidth;
+    const height = stage.clientHeight;
+    if (!rect || rect.right < 0 || rect.left > width || rect.bottom < 0 || rect.top > height) {
+      button.hidden = true;
+      return;
+    }
+    button.style.left = `${Math.max(12, Math.min(width - 12, rect.right + 7))}px`;
+    const lift = rect.height < 26 ? 10 : 4;
+    button.style.top = `${Math.max(12, Math.min(height - 12, rect.top - lift))}px`;
+    button.hidden = false;
   }
 
   function editNode(id) {
@@ -384,7 +411,9 @@
     input.autocomplete = 'off';
     $('stage').append(input);
     inlineEdit = { input, node };
+    canvas.setEditingNode(node.id);
     placeInlineEditor(canvas.getViewport());
+    input.addEventListener('wheel', event => canvas.wheel(event), { passive: false });
     input.addEventListener('blur', () => finishInlineEdit());
     input.addEventListener('keydown', event => {
       if (event.key !== 'Enter' && event.key !== 'Escape') return;
@@ -400,18 +429,24 @@
   function placeInlineEditor({ x, y, zoom }) {
     const { input, node } = inlineEdit;
     const stage = $('stage');
-    const width = Math.max(132, Math.min(stage.clientWidth - 24, node.w * zoom));
+    const width = Math.min(stage.clientWidth - 16, Math.max(132, Math.min(440, node.w * zoom)));
     const left = x + (node.x + node.w / 2) * zoom - width / 2;
     const top = y + (node.y + node.h / 2) * zoom;
+    const editorLeft = Math.max(8, Math.min(stage.clientWidth - width - 8, left));
+    const stageLeft = stage.getBoundingClientRect().left;
+    const toolbar = stage.querySelector('.tools').getBoundingClientRect();
+    const coversToolbar = editorLeft + stageLeft < toolbar.right && editorLeft + stageLeft + width > toolbar.left;
+    const minimumTop = coversToolbar ? toolbar.bottom - stage.getBoundingClientRect().top + 19 : 20;
     input.style.width = `${width}px`;
-    input.style.left = `${Math.max(8, Math.min(stage.clientWidth - width - 8, left))}px`;
-    input.style.top = `${Math.max(44, Math.min(stage.clientHeight - 25, top))}px`;
+    input.style.left = `${editorLeft}px`;
+    input.style.top = `${Math.max(minimumTop, Math.min(stage.clientHeight - 25, top))}px`;
   }
 
   function finishInlineEdit(cancel = false) {
     if (!inlineEdit) return;
     const { input, node } = inlineEdit;
     inlineEdit = null;
+    canvas.setEditingNode(null);
     const label = input.value.trim();
     input.remove();
     if (cancel || node.label === label || !tree.nodes.has(node.id)) return;
@@ -471,25 +506,32 @@
     return { id: uid(), x: 0, y: 0, label, body: '', w, h: Math.max(46, rows * 17 + 24), kind: 'node', color, ...extra };
   }
 
-  function branchLocation(parent) {
-    const siblings = tree.children.get(parent.id) || [];
-    const base = parent.y + parent.h / 2 - 23;
-    let bottom = base - graph.settings.nodeGap;
-    const stack = [...siblings];
-    while (stack.length) {
-      const id = stack.pop();
-      const node = tree.nodes.get(id);
-      bottom = Math.max(bottom, node.y + node.h);
-      for (const child of tree.children.get(id) || []) stack.push(child);
-    }
-    return { x: parent.x + parent.w + graph.settings.levelGap, y: Math.max(base, bottom + graph.settings.nodeGap) };
+  function revealNewChild(node) {
+    const rect = canvas.nodeScreenRect(node.id);
+    if (!rect) return;
+    const stage = $('stage');
+    const width = stage.clientWidth;
+    const height = stage.clientHeight;
+    const x = (rect.left + rect.right) / 2;
+    const y = (rect.top + rect.bottom) / 2;
+    const shiftX = Math.max(76, Math.min(width - 76, x)) - x;
+    const shiftY = Math.max(76, Math.min(height - 58, y)) - y;
+    if (!shiftX && !shiftY) return;
+    const camera = canvas.getViewport();
+    canvas.setViewport({ x: camera.x + shiftX, y: camera.y + shiftY, zoom: camera.zoom });
   }
 
   function addNode(parent = null, position = null, extra = {}) {
     const node = makeNode(extra.label || 'New node', extra.color || parent?.color || palette[0], extra);
-    const spot = position || (parent ? branchLocation(parent) : worldCenter());
-    node.x = snapped(spot.x - (position || parent ? 0 : node.w / 2));
-    node.y = snapped(spot.y - (position || parent ? 0 : node.h / 2));
+    if (parent) {
+      const spot = layout.planInsertion(graph, parent.id, [node], []);
+      node.x += spot.x;
+      node.y += spot.y;
+    } else {
+      const spot = position || worldCenter();
+      node.x = snapped(spot.x - (position ? 0 : node.w / 2));
+      node.y = snapped(spot.y - (position ? 0 : node.h / 2));
+    }
     change(() => {
       graph.nodes.push(node);
       if (parent) {
@@ -501,7 +543,7 @@
       selection = { id: node.id, kind: 'node' };
     }, parent ? 'Child added' : 'Node added');
     setTool('select');
-    if (parent) canvas.focus(node.id);
+    if (parent) revealNewChild(node);
     if (node.kind !== 'image') editNode(node.id);
     return node;
   }
@@ -638,9 +680,16 @@
       nodes.push(node);
       if (branchParent) edges.push({ id: uid(), from: branchParent.id, to: node.id, kind: 'tree', label: '', color: node.color });
     }
-    const area = parent ? branchLocation(parent) : worldCenter();
+    const area = parent ? { x: 0, y: 0 } : worldCenter();
     const positions = layout.branchPositions({ nodes, edges, settings: graph.settings }, area.x, area.y);
     for (const node of nodes) Object.assign(node, positions.get(node.id));
+    if (parent) {
+      const translation = layout.planInsertion(graph, parent.id, nodes, edges);
+      for (const node of nodes) {
+        node.x += translation.x;
+        node.y += translation.y;
+      }
+    }
     change(() => {
       graph.nodes = graph.nodes.concat(nodes);
       graph.edges = graph.edges.concat(edges);
@@ -916,6 +965,15 @@
   listen('autoSpaceToggle', 'change', event => change(() => { graph.settings.autoSpace = event.target.checked; }));
 
   for (const button of document.querySelectorAll('[data-tool]')) button.addEventListener('click', () => setTool(button.dataset.tool));
+  listen('hoverChildButton', 'pointerleave', event => {
+    if (event.relatedTarget !== $('graphCanvas')) canvas.clearNodeHover();
+  });
+  listen('hoverChildButton', 'click', () => {
+    const parent = tree.nodes.get(hoveredNodeId);
+    if (!parent) return;
+    canvas.clearNodeHover();
+    addNode(parent);
+  });
   listen('addNodeButton', 'click', () => addNode());
   listen('undoButton', 'click', undo);
   listen('redoButton', 'click', redo);
@@ -977,6 +1035,15 @@
   listen('zoomIn', 'click', () => canvas.zoomBy(1.2));
   listen('zoomReset', 'click', () => canvas.zoomBy(1 / canvas.getViewport().zoom));
   listen('fitButton', 'click', () => canvas.fit());
+  for (const id of ['zoomOut', 'zoomReset', 'zoomIn', 'fitButton', 'minimapCanvas']) {
+    listen(id, 'pointerdown', event => {
+      if (inlineEdit) event.preventDefault();
+    });
+  }
+  window.addEventListener('resize', () => {
+    if (inlineEdit) placeInlineEditor(canvas.getViewport());
+    if (hoveredNodeId != null) positionHoverChild();
+  });
   listen('helpButton', 'click', () => $('helpDialog').showModal());
   listen('helpClose', 'click', () => $('helpDialog').close());
 
@@ -1000,6 +1067,7 @@
     if (command && key === 's') { event.preventDefault(); exportGraph(); return; }
     if (command && key === 'o') { event.preventDefault(); $('importInput').click(); return; }
     if (isField(event.target)) return;
+    if ((key === 'enter' || key === ' ') && event.target.closest?.('button, summary, a')) return;
     if (command) {
       if (key === 'z' || key === 'y') { event.preventDefault(); if (event.shiftKey || key === 'y') redo(); else undo(); }
       if (key === 'c' && selectedNode()) clipboard = clone(selectedNode());

@@ -83,7 +83,27 @@
     return positions;
   }
 
-  const nodeRect = node => ({ id: node.id, x: node.x, y: node.y, right: node.x + node.w, bottom: node.y + node.h });
+  function nodeRect(node) {
+    const angle = Number(node.style?.angle) || 0;
+    if (!angle) return { id: node.id, x: node.x, y: node.y, right: node.x + node.w, bottom: node.y + node.h };
+    const x = node.x + node.w / 2;
+    const y = node.y + node.h / 2;
+    const cosine = Math.abs(Math.cos(angle));
+    const sine = Math.abs(Math.sin(angle));
+    const halfWidth = (cosine * node.w + sine * node.h) / 2;
+    const halfHeight = (cosine * node.h + sine * node.w) / 2;
+    return { id: node.id, x: x - halfWidth, y: y - halfHeight, right: x + halfWidth, bottom: y + halfHeight };
+  }
+
+  const isFrame = node => node.kind === 'frame' || node.kind === 'magicframe';
+  const isLocked = node => node.locked ?? node.source?.locked;
+  const middleY = rect => (rect.y + rect.bottom) / 2;
+  const translate = (rect, x, y) => ({ ...rect, x: rect.x + x, right: rect.right + x, y: rect.y + y, bottom: rect.bottom + y });
+
+  function spacing(graph) {
+    const y = Math.max(0, graph.settings?.nodeGap ?? 44);
+    return { x: Math.min(y, Math.max(0, graph.settings?.levelGap ?? 96)), y };
+  }
 
   function spatialIndex() {
     const tiles = new Map();
@@ -123,68 +143,166 @@
         }
       },
       overlaps(rect, gap) {
-        const keys = tileKeys(rect, gap);
+        const keys = tileKeys(rect, Math.max(gap.x, gap.y));
         const nearby = keys ? new Set(wide) : all;
         if (keys) for (const key of keys) for (const candidate of tiles.get(key) || []) nearby.add(candidate);
         return Array.from(nearby).filter(candidate => candidate.id !== rect.id &&
-          candidate.x < rect.right + gap && candidate.right > rect.x - gap &&
-          candidate.y < rect.bottom + gap && candidate.bottom > rect.y - gap);
+          candidate.x < rect.right + gap.x && candidate.right > rect.x - gap.x &&
+          candidate.y < rect.bottom + gap.y && candidate.bottom > rect.y - gap.y);
       },
     };
   }
 
-  function moveBelow(rect, blockers, gap) {
-    const y = blockers.reduce((next, blocker) => Math.max(next, blocker.bottom + gap), rect.y);
-    return { ...rect, y, bottom: y + rect.bottom - rect.y };
+  function clearY(rects, occupied, x, y, gap, direction, grid = 0) {
+    while (true) {
+      let next = y;
+      for (const rect of rects) {
+        for (const blocker of occupied.overlaps(translate(rect, x, y), gap)) {
+          next = direction > 0 ? Math.max(next, blocker.bottom + gap.y - rect.y)
+            : Math.min(next, blocker.y - gap.y - rect.bottom);
+        }
+      }
+      if (Math.abs(next - y) < 1e-8) return y;
+      y = grid ? (direction > 0 ? Math.ceil(next / grid) : Math.floor(next / grid)) * grid : next;
+    }
+  }
+
+  function insertionObstacles(graph, footprint, x, gap) {
+    const occupied = spatialIndex();
+    let left = Infinity;
+    let innerLeft = -Infinity;
+    let right = -Infinity;
+    let innerRight = Infinity;
+    let height = Infinity;
+    for (const rect of footprint) {
+      left = Math.min(left, rect.x + x);
+      innerLeft = Math.max(innerLeft, rect.x + x);
+      right = Math.max(right, rect.right + x);
+      innerRight = Math.min(innerRight, rect.right + x);
+      height = Math.min(height, rect.bottom - rect.y);
+    }
+    const lanes = new Map();
+    for (const node of graph.nodes) {
+      if (isFrame(node)) continue;
+      const rect = nodeRect(node);
+      if (rect.x >= right + gap.x || rect.right <= left - gap.x) continue;
+      const hitsWholeFootprint = rect.x < innerRight + gap.x && rect.right > innerLeft - gap.x;
+      const lane = hitsWholeFootprint ? 'all' : `${rect.x},${rect.right}`;
+      if (!lanes.has(lane)) lanes.set(lane, []);
+      lanes.get(lane).push(rect);
+    }
+    // A vertical gap smaller than every incoming rectangle cannot be a usable slot.
+    const minSlot = height + 2 * gap.y;
+    for (const lane of lanes.values()) {
+      lane.sort((first, second) => first.y - second.y);
+      let run;
+      for (const rect of lane) {
+        if (run && rect.y - run.bottom < minSlot) {
+          run.x = Math.min(run.x, rect.x);
+          run.right = Math.max(run.right, rect.right);
+          run.bottom = Math.max(run.bottom, rect.bottom);
+        } else {
+          if (run) occupied.add(run);
+          run = rect;
+        }
+      }
+      if (run) occupied.add(run);
+    }
+    return occupied;
+  }
+
+  function planInsertion(graph, parentId, nodes, edges = []) {
+    const parent = graph.nodes.find(node => node.id === parentId);
+    if (!parent || !nodes.length) return { x: 0, y: 0 };
+    const footprint = nodes.filter(node => !isFrame(node)).map(nodeRect);
+    if (!footprint.length) footprint.push(nodeRect(nodes[0]));
+
+    const childIds = new Set(edges.filter(edge => edge.kind === 'tree').map(edge => edge.to));
+    const first = nodes.find(node => !childIds.has(node.id)) || nodes[0];
+    const left = footprint.reduce((minimum, rect) => Math.min(minimum, rect.x), Infinity);
+    const parentBounds = nodeRect(parent);
+    const grid = graph.settings?.snap ? Math.max(1, graph.settings.gridSize || 16) : 0;
+    const levelGap = Math.max(0, graph.settings?.levelGap ?? 96);
+    const column = parentBounds.right + levelGap;
+    const siblings = new Set(graph.edges.filter(edge => edge.kind === 'tree' && edge.from === parentId).map(edge => edge.to));
+    const siblingColumn = graph.nodes.filter(node => siblings.has(node.id)).map(node => nodeRect(node).x)
+      .filter(left => left > parentBounds.right && Math.abs(left - column) <= Math.min(36, levelGap * .2))
+      .sort((first, second) => Math.abs(first - column) - Math.abs(second - column))[0];
+    const destination = siblingColumn ?? (grid ? Math.ceil(column / grid) * grid : column);
+    const x = destination - left;
+    const alignment = middleY(parentBounds) - (first.y + first.h / 2);
+    const y = grid ? Math.round(alignment / grid) * grid : alignment;
+    const gap = spacing(graph);
+    const occupied = insertionObstacles(graph, footprint, x, gap);
+    return { x, y: clearY(footprint, occupied, x, y, gap, 1, grid) };
   }
 
   function repairSpacing(graph, seedIds) {
     const placed = spatialIndex();
-    const gap = seedIds ? Math.min(24, (graph.settings?.nodeGap ?? 44) / 2) : graph.settings?.nodeGap ?? 44;
+    const gap = spacing(graph);
     const deltas = new Map();
-    const rects = graph.nodes.map(nodeRect);
+    const nodes = graph.nodes.filter(node => !isFrame(node));
+    const rects = nodes.map(nodeRect);
+    const locked = new Set(nodes.filter(isLocked).map(node => node.id));
 
     if (!seedIds) {
+      for (const rect of rects) if (locked.has(rect.id)) placed.add(rect);
       rects.sort((left, right) => left.y - right.y || left.x - right.x);
       for (const original of rects) {
-        let rect = original;
-        let blockers = placed.overlaps(rect, gap);
-        while (blockers.length) {
-          rect = moveBelow(rect, blockers, gap);
-          blockers = placed.overlaps(rect, gap);
-        }
-        placed.add(rect);
-        if (rect.y !== original.y) deltas.set(rect.id, { x: 0, y: rect.y - original.y });
+        if (locked.has(original.id)) continue;
+        const y = clearY([original], placed, 0, 0, gap, 1);
+        placed.add(translate(original, 0, y));
+        if (y) deltas.set(original.id, { x: 0, y });
       }
       return deltas;
     }
 
     const seeds = new Set(seedIds);
-    const pending = spatialIndex();
-    const wave = [];
-    for (const rect of rects) {
-      if (seeds.has(rect.id)) {
-        placed.add(rect);
-        wave.push(rect);
-      } else pending.add(rect);
+    if (!seeds.size) return deltas;
+    const { parent } = hierarchy(graph);
+    const ancestors = new Set();
+    for (const seed of seeds) {
+      for (let id = parent.get(seed); id != null && !ancestors.has(id); id = parent.get(id)) ancestors.add(id);
     }
+    const pending = spatialIndex();
+    const footprint = [];
+    for (const rect of rects) {
+      if (seeds.has(rect.id)) footprint.push(rect);
+      else if (ancestors.has(rect.id) || locked.has(rect.id)) placed.add(rect);
+      else pending.add(rect);
+    }
+    // Move the seed as a unit if it overlaps an ancestor or locked node.
+    let seedY = 0;
+    if (footprint.length && !footprint.some(rect => locked.has(rect.id))) {
+      const down = clearY(footprint, placed, 0, 0, gap, 1);
+      if (down) {
+        const up = clearY(footprint, placed, 0, 0, gap, -1);
+        seedY = Math.abs(up) < down ? up : down;
+      }
+    }
+    const wave = footprint.map(original => {
+      const rect = translate(original, 0, seedY);
+      placed.add(rect);
+      if (seedY) deltas.set(rect.id, { x: 0, y: seedY });
+      return { rect, direction: 0 };
+    });
     for (let index = 0; index < wave.length; index++) {
-      const current = wave[index];
-      for (const original of pending.overlaps(current, gap).sort((left, right) => left.y - right.y)) {
+      const { rect: current, direction } = wave[index];
+      const center = middleY(current);
+      const blockers = pending.overlaps(current, gap);
+      blockers.sort((left, right) => Math.abs(middleY(left) - center) - Math.abs(middleY(right) - center));
+      for (const original of blockers) {
         pending.remove(original);
-        let rect = moveBelow(original, [current], gap);
-        let blockers = placed.overlaps(rect, gap);
-        while (blockers.length) {
-          rect = moveBelow(rect, blockers, gap);
-          blockers = placed.overlaps(rect, gap);
-        }
+        const push = direction || (middleY(original) < center ? -1 : 1);
+        const y = clearY([original], placed, 0, 0, gap, push);
+        const rect = translate(original, 0, y);
         placed.add(rect);
-        wave.push(rect);
-        deltas.set(rect.id, { x: 0, y: rect.y - original.y });
+        wave.push({ rect, direction: push });
+        if (y) deltas.set(rect.id, { x: 0, y });
       }
     }
     return deltas;
   }
 
-  window.LGFLayout = { hierarchy, branchPositions, repairSpacing };
+  window.LGFLayout = { hierarchy, branchPositions, planInsertion, repairSpacing };
 })();

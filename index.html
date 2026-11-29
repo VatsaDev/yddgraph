@@ -6,12 +6,13 @@
   <meta name="theme-color" content="#ffffff">
   <meta name="description" content="A local-first browser workspace for organizing and editing large graphs.">
   <title>yddgraph</title>
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?v=2">
   <script src="./formats.js" defer></script>
   <script src="./bundle.js" defer></script>
-  <script src="./canvas.js" defer></script>
-  <script src="./layout.js" defer></script>
-  <script src="./app.js" defer></script>
+  <script src="./routes.js" defer></script>
+  <script src="./canvas.js?v=2" defer></script>
+  <script src="./layout.js?v=2" defer></script>
+  <script src="./app.js?v=2" defer></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -87,6 +88,9 @@
 
       <main id="stage" class="stage" aria-label="Graph workspace">
         <canvas id="graphCanvas" tabindex="0" aria-label="Interactive graph canvas"></canvas>
+        <button id="hoverChildButton" class="hover-child" type="button" aria-label="Add child node" title="Add child node" data-canvas-hover-add hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+        </button>
         <div id="emptyCanvas" class="empty-canvas" hidden>Double-click to add a node</div>
 
         <div class="stage-toggles">
