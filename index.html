@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" content="A local-first browser workspace for organizing and editing large graphs.">
+  <title>yddgraph</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./formats.js" defer></script>
+  <script src="./bundle.js" defer></script>
+  <script src="./canvas.js" defer></script>
+  <script src="./layout.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="i-brand" viewBox="0 0 24 24"><path d="M6.5 8h4a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h3m-5-4h5"/><circle cx="5" cy="8" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="19" cy="16" r="2"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-select" viewBox="0 0 24 24"><path d="m5 3 14 10-6 1.5-3.5 5L5 3Z"/></symbol>
+      <symbol id="i-pan" viewBox="0 0 24 24"><path d="M8 12V6a1.5 1.5 0 0 1 3 0v4-5a1.5 1.5 0 0 1 3 0v5-4a1.5 1.5 0 0 1 3 0v5-2a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7h-1a5 5 0 0 1-4.1-2.1L4 13a1.5 1.5 0 0 1 2.4-1.8L8 13"/></symbol>
+      <symbol id="i-connect" viewBox="0 0 24 24"><rect x="3" y="14" width="6" height="6" rx="1.5"/><rect x="15" y="4" width="6" height="6" rx="1.5"/><path d="M9 17h3a3 3 0 0 0 3-3v-1a3 3 0 0 1 3-3"/></symbol>
+      <symbol id="i-node" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M8 12h8m-4-4v8"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 13 4 8l5-5M4 8h10a6 6 0 0 1 0 12h-2"/></symbol>
+      <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 13 5-5-5-5m5 5H10a6 6 0 0 0 0 12h2"/></symbol>
+      <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3" y="9" width="6" height="6" rx="1.25"/><rect x="16" y="3" width="5" height="5" rx="1.25"/><rect x="16" y="16" width="5" height="5" rx="1.25"/><path d="M9 12h3m4-6h-2a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+      <symbol id="i-spacing" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></symbol>
+      <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+      <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9.5a3 3 0 1 1 4.2 2.8c-.9.4-1.2.7-1.2 1.7m0 3h.01"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11m-11 6h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12M10 11v5m4-5v5"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m5 19 6-6 3 3 2-2 4 4"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="2.6"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="workspace">
+    <header class="app-header">
+      <div class="brand" aria-label="yddgraph">
+        <span class="brand-icon"><svg class="icon"><use href="#i-brand"/></svg></span>
+        <span class="brand-name">yddgraph</span>
+      </div>
+      <div class="document-title">
+        <input id="graphTitle" aria-label="Graph title" maxlength="140" value="Untitled graph" spellcheck="false">
+      </div>
+      <div class="header-actions">
+        <div class="open-controls">
+          <button id="importButton" class="button header-open" type="button" title="Open graph (Ctrl+O)">
+            <span>Open</span>
+          </button>
+          <details id="openOptions" class="menu-anchor open-options">
+            <summary class="button header-open open-options-toggle" title="More import options" aria-label="More import options">
+              <svg class="icon chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="popover export-menu open-menu">
+              <button id="newGraphButton" type="button">New graph</button>
+              <button id="assetsFolderButton" type="button">Find linked images…</button>
+            </div>
+          </details>
+        </div>
+        <div class="menu-anchor export-anchor">
+          <button id="exportButton" class="button header-export" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="exportMenu">
+            <span>Export</span><svg class="icon chevron"><use href="#i-chevron"/></svg>
+          </button>
+          <div id="exportMenu" class="popover export-menu" hidden>
+            <button type="button" data-export="lgf" title="Export LGF. Images are included in a ZIP when present."><span>Large Graph Format</span><small>.lgf</small></button>
+            <button type="button" data-export="portable" title="Export DOT and Markdown. Images are included in a ZIP when present."><span>DOT + Markdown</span><small>.graph.md</small></button>
+          </div>
+        </div>
+      </div>
+      <input id="importInput" type="file" multiple accept=".lgf,.zip,.excalidraw,.json,.md,.dot,.txt,image/*" hidden>
+      <input id="assetsFolderInput" type="file" webkitdirectory multiple hidden>
+      <input id="assetInput" type="file" accept="image/*" hidden>
+    </header>
+
+    <div class="app-body">
+      <aside id="outlinePanel" class="sidebar outline-panel" aria-label="Outline">
+        <div class="panel-heading">
+          <h2>Outline</h2>
+          <span id="outlineCount" class="count-badge" title="Nodes in outline"></span>
+        </div>
+        <div class="outline-search">
+          <svg class="icon"><use href="#i-search"/></svg>
+          <input id="outlineSearch" type="search" aria-label="Search nodes" placeholder="Search nodes" autocomplete="off" spellcheck="false">
+          <kbd title="Focus search">/</kbd>
+        </div>
+        <nav id="outlineTree" class="outline-tree" aria-label="Graph nodes"></nav>
+      </aside>
+
+      <main id="stage" class="stage" aria-label="Graph workspace">
+        <canvas id="graphCanvas" tabindex="0" aria-label="Interactive graph canvas"></canvas>
+        <div id="emptyCanvas" class="empty-canvas" hidden>Double-click to add a node</div>
+
+        <div class="stage-toggles">
+          <button id="toggleOutline" class="surface icon-button" type="button" aria-label="Toggle outline" title="Toggle outline" aria-controls="outlinePanel" aria-expanded="true"><svg class="icon flip"><use href="#i-panel"/></svg></button>
+          <button id="toggleProperties" class="surface icon-button" type="button" aria-label="Toggle properties" title="Toggle properties" aria-controls="propertiesPanel" aria-expanded="false"><svg class="icon"><use href="#i-panel"/></svg></button>
+        </div>
+
+        <div class="tools surface" role="toolbar" aria-label="Canvas tools">
+          <button class="tool icon-button active" type="button" data-tool="select" aria-label="Select" aria-pressed="true" title="Select (V)"><svg class="icon"><use href="#i-select"/></svg></button>
+          <button class="tool icon-button" type="button" data-tool="pan" aria-label="Pan" aria-pressed="false" title="Pan (H or hold Space)"><svg class="icon"><use href="#i-pan"/></svg></button>
+          <button class="tool icon-button" type="button" data-tool="connect" aria-label="Connect nodes" aria-pressed="false" title="Connect nodes (C)"><svg class="icon"><use href="#i-connect"/></svg></button>
+          <button id="addNodeButton" class="tool icon-button" type="button" aria-label="Add node" title="Add node (N)"><svg class="icon"><use href="#i-node"/></svg></button>
+          <span class="tool-separator"></span>
+          <details id="canvasOptions" class="menu-anchor">
+            <summary class="tool icon-button menu-summary" aria-label="More canvas tools" title="More canvas tools"><svg class="icon"><use href="#i-more"/></svg></summary>
+            <div class="popover canvas-menu">
+              <button id="generateButton" class="menu-item" type="button"><svg class="icon"><use href="#i-list"/></svg>Generate from list</button>
+              <button id="insertImageButton" class="menu-item" type="button"><svg class="icon"><use href="#i-image"/></svg>Insert image</button>
+              <div class="menu-divider"></div>
+              <button id="layoutButton" class="menu-item" type="button"><svg class="icon"><use href="#i-layout"/></svg>Lay out tree</button>
+              <button id="spacingButton" class="menu-item" type="button" aria-expanded="false" aria-controls="spacingMenu"><svg class="icon"><use href="#i-spacing"/></svg>Spacing<svg class="icon chevron"><use href="#i-chevron"/></svg></button>
+              <div id="spacingMenu" class="spacing-menu" hidden>
+                <div class="spacing-fields">
+                  <label for="nodeGap">Node gap<input id="nodeGap" type="number" min="12" max="1000" step="4" value="32"></label>
+                  <label for="levelGap">Level gap<input id="levelGap" type="number" min="20" max="2000" step="4" value="100"></label>
+                </div>
+                <label class="checkbox-row"><input id="snapToggle" type="checkbox" checked>Snap moved nodes</label>
+                <label class="checkbox-row"><input id="autoSpaceToggle" type="checkbox" checked>Space new children when crowded</label>
+                <div class="spacing-actions">
+                  <button id="repairButton" class="button secondary" type="button">Repair overlaps</button>
+                  <button id="applySpacingButton" class="button primary" type="button">Apply</button>
+                </div>
+              </div>
+              <div class="menu-divider"></div>
+              <button id="undoButton" class="menu-item" type="button" disabled><svg class="icon"><use href="#i-undo"/></svg>Undo<kbd>Ctrl Z</kbd></button>
+              <button id="redoButton" class="menu-item" type="button" disabled><svg class="icon"><use href="#i-redo"/></svg>Redo<kbd>Ctrl Shift Z</kbd></button>
+            </div>
+          </details>
+        </div>
+
+        <div class="canvas-bottom">
+          <div class="zoom surface" role="group" aria-label="Zoom controls">
+            <button id="zoomOut" class="tool icon-button" type="button" title="Zoom out" aria-label="Zoom out"><svg class="icon"><use href="#i-minus"/></svg></button>
+            <button id="zoomReset" class="tool zoom-reset" type="button" title="Reset zoom to 100%" aria-label="Reset zoom"><span id="zoomValue">100%</span></button>
+            <button id="zoomIn" class="tool icon-button" type="button" title="Zoom in" aria-label="Zoom in"><svg class="icon"><use href="#i-plus"/></svg></button>
+            <span class="tool-separator"></span>
+            <button id="fitButton" class="tool icon-button" type="button" title="Fit graph" aria-label="Fit graph"><svg class="icon"><use href="#i-fit"/></svg></button>
+          </div>
+          <div class="minimap surface">
+            <canvas id="minimapCanvas" aria-label="Graph overview"></canvas>
+          </div>
+        </div>
+      </main>
+
+      <aside id="propertiesPanel" class="sidebar properties-panel" aria-label="Properties" hidden>
+        <div class="panel-heading">
+          <h2>Properties</h2>
+        </div>
+        <div id="emptyProperties" class="inspector-empty">
+          <p>Select a node or connection to edit it.</p>
+        </div>
+        <div id="nodeProperties" class="inspector" hidden>
+          <label for="nodeLabel">Label</label>
+          <input id="nodeLabel" type="text" autocomplete="off" placeholder="Untitled node">
+          <label for="nodeBody">Notes <span class="muted field-hint">Markdown</span></label>
+          <textarea id="nodeBody" rows="6" placeholder="Write notes or paste a list…"></textarea>
+          <div class="paired-fields">
+            <label for="nodeKind">Type</label>
+            <label for="nodeColor">Color</label>
+            <select id="nodeKind">
+              <option value="node">Node</option>
+              <option value="text">Text</option>
+              <option value="image">Image</option>
+              <option value="rectangle">Rectangle</option>
+              <option value="ellipse">Ellipse</option>
+              <option value="diamond">Diamond</option>
+              <option value="frame">Frame</option>
+            </select>
+            <input id="nodeColor" type="color" value="#a89afa" aria-label="Node color">
+          </div>
+          <div class="inspector-meta">
+            <div><span>Position</span><output id="nodePosition"></output></div>
+            <div><span>Size</span><output id="nodeDimensions"></output></div>
+          </div>
+          <div class="inspector-actions">
+            <button id="childButton" class="button inspector-button" type="button"><svg class="icon"><use href="#i-plus"/></svg>Add child</button>
+            <button id="splitButton" class="button inspector-button" type="button"><svg class="icon"><use href="#i-list"/></svg>List to children</button>
+          </div>
+          <button id="deleteNodeButton" class="button danger" type="button"><svg class="icon"><use href="#i-trash"/></svg>Delete node</button>
+        </div>
+        <div id="edgeProperties" class="inspector" hidden>
+          <label for="edgeLabel">Label</label>
+          <input id="edgeLabel" type="text" autocomplete="off" placeholder="Optional label">
+          <div class="paired-fields">
+            <label for="edgeKind">Type</label>
+            <label for="edgeColor">Color</label>
+            <select id="edgeKind">
+              <option value="tree">Tree branch</option>
+              <option value="link">Cross-link</option>
+            </select>
+            <input id="edgeColor" type="color" value="#9296b3" aria-label="Connection color">
+          </div>
+          <div class="inspector-meta">
+            <div><span>From</span><output id="edgeFrom"></output></div>
+            <div><span>To</span><output id="edgeTo"></output></div>
+          </div>
+          <div class="inspector-actions">
+            <button id="edgeResetRoute" class="button inspector-button" type="button"><svg class="icon"><use href="#i-fit"/></svg>Reset line route</button>
+          </div>
+          <button id="deleteEdgeButton" class="button danger" type="button"><svg class="icon"><use href="#i-trash"/></svg>Delete connection</button>
+        </div>
+      </aside>
+    </div>
+
+    <footer id="graphStatus" class="status-bar">
+      <div class="status-counts">
+        <span id="nodeCount">0 nodes</span>
+        <span id="edgeCount">0 connections</span>
+      </div>
+      <span id="statusMessage" class="status-message" role="status"></span>
+      <div class="status-right">
+        <span id="graphInfo"></span>
+        <button id="helpButton" class="tool icon-button" type="button" title="Controls and shortcuts" aria-label="Controls and shortcuts"><svg class="icon"><use href="#i-help"/></svg></button>
+      </div>
+    </footer>
+  </div>
+
+  <dialog id="generateDialog" class="dialog" aria-labelledby="generateTitle">
+    <div class="dialog-top">
+      <div><h2 id="generateTitle">Generate from list</h2><p>Paste a Markdown list. Indented items become child nodes.</p></div>
+    </div>
+    <label class="visually-hidden" for="outlineInput">Markdown outline</label>
+    <textarea id="outlineInput" rows="9" spellcheck="false" placeholder="- A branch&#10;  - First child&#10;  - Second child"></textarea>
+    <label class="checkbox-row"><input id="generateAsChild" type="checkbox">Add under selected node</label>
+    <div id="generatePreview" class="generate-preview" aria-live="polite"></div>
+    <div class="dialog-actions">
+      <button id="generateCancel" class="button secondary" type="button">Cancel</button>
+      <button id="generateConfirm" class="button primary" type="button">Create nodes</button>
+    </div>
+  </dialog>
+
+  <dialog id="helpDialog" class="dialog help-dialog" aria-labelledby="helpTitle">
+    <div class="dialog-top">
+      <div><h2 id="helpTitle">Controls</h2><p>Work in the canvas or jump to a node from the outline.</p></div>
+      <button id="helpClose" class="tool icon-button" type="button" aria-label="Close help"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <dl class="shortcut-list">
+      <div><dt>Add a labeled node</dt><dd><kbd>N</kbd> or double-click the canvas</dd></div>
+      <div><dt>Connect nodes</dt><dd><kbd>C</kbd> or drag a node handle</dd></div>
+      <div><dt>Move a line</dt><dd>Select it and drag a control point</dd></div>
+      <div><dt>Pan the canvas</dt><dd>Hold <kbd>Space</kbd> and drag</dd></div>
+      <div><dt>Search the outline</dt><dd><kbd>/</kbd></dd></div>
+      <div><dt>Undo</dt><dd><kbd>Ctrl</kbd> <kbd>Z</kbd></dd></div>
+    </dl>
+  </dialog>
+</body>
+</html>
