@@ -58,21 +58,13 @@
             <summary class="button header-open open-options-toggle" title="More import options" aria-label="More import options">
               <svg class="icon chevron"><use href="#i-chevron"/></svg>
             </summary>
-            <div class="popover export-menu open-menu">
+            <div class="popover open-menu">
               <button id="newGraphButton" type="button">New graph</button>
               <button id="assetsFolderButton" type="button">Find linked images…</button>
             </div>
           </details>
         </div>
-        <div class="menu-anchor export-anchor">
-          <button id="exportButton" class="button header-export" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="exportMenu">
-            <span>Export</span><svg class="icon chevron"><use href="#i-chevron"/></svg>
-          </button>
-          <div id="exportMenu" class="popover export-menu" hidden>
-            <button type="button" data-export="lgf" title="Export LGF. Images are included in a ZIP when present."><span>Large Graph Format</span><small>.lgf</small></button>
-            <button type="button" data-export="portable" title="Export DOT and Markdown. Images are included in a ZIP when present."><span>DOT + Markdown</span><small>.graph.md</small></button>
-          </div>
-        </div>
+        <button id="exportButton" class="button header-export" type="button" title="Export LGF (Ctrl+S)">Export</button>
       </div>
       <input id="importInput" type="file" multiple accept=".lgf,.zip,.excalidraw,.json,.md,.dot,.txt,image/*" hidden>
       <input id="assetsFolderInput" type="file" webkitdirectory multiple hidden>

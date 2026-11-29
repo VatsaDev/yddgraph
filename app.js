@@ -773,25 +773,21 @@
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
-  async function exportGraph(type) {
+  async function exportGraph() {
     finishInlineEdit();
     finishEditing();
-    if (type !== 'lgf' && type !== 'portable') return;
     const name = graph.title.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/[. ]+$/, '') || 'graph';
-    menu('exportMenu', 'exportButton', false);
     const documentGraph = { ...graph, viewport: canvas.getViewport() };
-    const extension = type === 'lgf' ? 'lgf' : 'graph.md';
     const images = Object.values(documentGraph.assets).filter(asset => /^data:image\//i.test(asset?.dataURL || '')).length;
     try {
       if (images) {
         status('Packaging images…');
-        const archive = await bundles.createBundle(documentGraph, type);
-        download(archive, `${name}.${extension}.zip`, 'application/zip');
-        status(`Exported ${name}.${extension}.zip with ${images} ${images === 1 ? 'image' : 'images'}.`);
+        const archive = await bundles.createBundle(documentGraph);
+        download(archive, `${name}.lgf.zip`, 'application/zip');
+        status(`Exported ${name}.lgf.zip with ${images} ${images === 1 ? 'image' : 'images'}.`);
       } else {
-        const text = type === 'lgf' ? format.serializeGraph(documentGraph) : format.toPortable(documentGraph);
-        download(text, `${name}.${extension}`, type === 'lgf' ? 'application/json' : 'text/markdown');
-        status(`Exported ${name}.${extension}`);
+        download(format.serializeGraph(documentGraph), `${name}.lgf`, 'application/json');
+        status(`Exported ${name}.lgf`);
       }
     } catch (error) {
       status(error.message || 'Could not export this graph.');
@@ -904,8 +900,7 @@
     });
   }
 
-  listen('exportButton', 'click', () => menu('exportMenu', 'exportButton'));
-  for (const button of document.querySelectorAll('[data-export]')) button.addEventListener('click', () => exportGraph(button.dataset.export));
+  listen('exportButton', 'click', exportGraph);
   listen('spacingButton', 'click', () => menu('spacingMenu', 'spacingButton'));
   listen('applySpacingButton', 'click', () => {
     applyLayout({ nodeGap: spacingValue('nodeGap'), levelGap: spacingValue('levelGap') });
@@ -986,16 +981,13 @@
   listen('helpClose', 'click', () => $('helpDialog').close());
 
   document.addEventListener('pointerdown', event => {
-    for (const [id, button] of [['exportMenu', 'exportButton'], ['spacingMenu', 'spacingButton']]) {
-      if (!$(id)?.hidden && !$(id).contains(event.target) && !$(button).contains(event.target)) menu(id, button, false);
-    }
+    if (!$('spacingMenu').hidden && !$('spacingMenu').contains(event.target) && !$('spacingButton').contains(event.target)) menu('spacingMenu', 'spacingButton', false);
     for (const id of ['openOptions', 'canvasOptions']) if ($(id)?.open && !$(id).contains(event.target)) $(id).open = false;
     if (contextMenu && !contextMenu.contains(event.target)) closeContextMenu();
   });
 
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
-      menu('exportMenu', 'exportButton', false);
       menu('spacingMenu', 'spacingButton', false);
       for (const id of ['openOptions', 'canvasOptions']) if ($(id)) $(id).open = false;
       closeContextMenu();
@@ -1005,7 +997,7 @@
     if ($('helpDialog')?.open || $('generateDialog')?.open) return;
     const key = event.key.toLowerCase();
     const command = event.ctrlKey || event.metaKey;
-    if (command && key === 's') { event.preventDefault(); exportGraph('lgf'); return; }
+    if (command && key === 's') { event.preventDefault(); exportGraph(); return; }
     if (command && key === 'o') { event.preventDefault(); $('importInput').click(); return; }
     if (isField(event.target)) return;
     if (command) {

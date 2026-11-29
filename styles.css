@@ -97,12 +97,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   border-radius: 7px;
   box-shadow: 0 4px 13px #16162c16;
 }
-.export-menu { min-width: 230px; }
 .open-menu { min-width: 168px; }
-.export-menu button, .menu-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; width: 100%; min-height: 31px; font-size: .875rem; text-align: left; white-space: nowrap; color: var(--text); background: none; border: 0; border-radius: 4px; }
-.export-menu button { justify-content: space-between; }
-.export-menu button:not(:disabled):hover, .menu-item:not(:disabled):hover { background: var(--hover); }
-.export-menu small { color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: .75rem; }
+.open-menu button, .menu-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; width: 100%; min-height: 31px; font-size: .875rem; text-align: left; white-space: nowrap; color: var(--text); background: none; border: 0; border-radius: 4px; }
+.open-menu button:not(:disabled):hover, .menu-item:not(:disabled):hover { background: var(--hover); }
 
 .app-body { position: relative; display: flex; min-height: 0; }
 .sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--panel); }

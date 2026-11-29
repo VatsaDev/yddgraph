@@ -573,96 +573,12 @@
       extras: { source: 'markdown' } });
   }
 
-  const dotQuote = (value) => JSON.stringify(String(value));
-  const dotAttributes = (attributes) => `[${Object.entries(attributes).map(([key, value]) => `${key}=${dotQuote(value)}`).join(', ')}]`;
-  const pointPairs = (points) => JSON.stringify(points.map((point) => [point.x, point.y]));
-
   function parseDotJson(value) {
     try {
       return JSON.parse(value);
     } catch {
       return undefined;
     }
-  }
-
-  function toDot(graph) {
-    const graphAttributes = { layout: 'neato', overlap: true, splines: true };
-    if (record(graph.settings)) graphAttributes.lgf_settings = JSON.stringify(graph.settings);
-    if (record(graph.viewport)) graphAttributes.lgf_viewport = JSON.stringify(graph.viewport);
-    const usedAssets = new Set(graph.nodes.map((node) => node.assetId));
-    const unusedAssets = Object.entries(graph.assets || {}).filter(([id]) => !usedAssets.has(id))
-      .map(([id, asset]) => {
-        const { dataURL, ...metadata } = object(asset);
-        return [id, metadata];
-      });
-    if (unusedAssets.length) graphAttributes.lgf_assets = JSON.stringify(Object.fromEntries(unusedAssets));
-    const lines = [`digraph ${dotQuote(graph.title || 'Untitled graph')} {`, `  graph ${dotAttributes(graphAttributes)};`, '  node [shape=box];'];
-    const ids = new Set(graph.nodes.map((node) => node.id));
-    for (const node of graph.nodes) {
-      const attributes = {
-        label: node.label,
-        pos: `${node.x + node.w / 2},${-(node.y + node.h / 2)}!`,
-        width: node.w / 72,
-        height: node.h / 72,
-        fixedsize: true,
-      };
-      if (node.kind) attributes.lgf_kind = node.kind;
-      if (node.color) attributes.color = node.color;
-      if (record(node.style)) attributes.lgf_style = JSON.stringify(node.style);
-      if (record(node.textStyle)) attributes.lgf_text_style = JSON.stringify(node.textStyle);
-      if (node.kind === 'ellipse' || node.kind === 'diamond') attributes.shape = node.kind;
-      if (node.assetId) {
-        attributes.lgf_asset_id = node.assetId;
-        const { reference, mimeType } = graph.assets?.[node.assetId] || {};
-        if (reference) attributes.lgf_asset = reference;
-        if (mimeType) attributes.lgf_asset_mime = mimeType;
-      }
-      if (node.link) attributes.URL = node.link;
-      lines.push(`  ${dotQuote(node.id)} ${dotAttributes(attributes)};`);
-    }
-    for (const [index, edge] of graph.edges.entries()) {
-      const stub = (side, point) => {
-        let id = `__lgf_endpoint_${index + 1}_${side}`;
-        while (ids.has(id)) id = '_' + id;
-        ids.add(id);
-        lines.push(`  ${dotQuote(id)} ${dotAttributes({ label: '', shape: 'point', width: 0, height: 0, pos: `${number(point?.x)},${-number(point?.y)}!`, lgf_stub: true })};`);
-        return id;
-      };
-      const from = edge.from ?? stub('start', edge.points?.[0] || edge.freeFrom);
-      const to = edge.to ?? stub('end', edge.points?.at(-1) || edge.freeTo);
-      const attributes = { id: edge.id, lgf_kind: edge.kind };
-      if (edge.label) attributes.label = edge.label;
-      if (edge.points?.length) attributes.lgf_points = pointPairs(edge.points);
-      if (edge.waypoints?.length) attributes.lgf_waypoints = pointPairs(edge.waypoints);
-      if (record(edge.anchors)) attributes.lgf_anchors = JSON.stringify(edge.anchors);
-      if (record(edge.style)) attributes.lgf_style = JSON.stringify(edge.style);
-      if (record(edge.textStyle)) attributes.lgf_text_style = JSON.stringify(edge.textStyle);
-      if (edge.kind === 'link') attributes.constraint = false;
-      if (edge.style?.backgroundColor) attributes.fillcolor = edge.style.backgroundColor;
-      if (edge.style?.strokeColor) attributes.color = edge.style.strokeColor;
-      if (edge.style && !edge.style.startArrowhead && !edge.style.endArrowhead) attributes.dir = 'none';
-      lines.push(`  ${dotQuote(from)} -> ${dotQuote(to)} ${dotAttributes(attributes)};`);
-    }
-    lines.push('}', '');
-    return lines.join('\n');
-  }
-
-  function toMarkdown(graph) {
-    const lines = [`# ${string(graph.title).replace(/\r?\n/g, ' ') || 'Untitled graph'}`, ''];
-    for (const node of graph.nodes) {
-      const id = encodeURIComponent(node.id);
-      const end = `<!-- lgf-end: ${id} -->`;
-      lines.push(`## ${string(node.label).replace(/\r?\n/g, ' ') || 'Untitled node'}`, '', `<!-- lgf-node: ${id} -->`);
-      if (node.body) lines.push(node.body.replaceAll(end, `\\${end}`));
-      lines.push(end, '');
-      const reference = graph.assets?.[node.assetId]?.reference;
-      if (typeof reference === 'string' && reference) lines.push(`Attachment: ${reference}`, '');
-    }
-    return lines.join('\n') + '\n';
-  }
-
-  function toPortable(graph) {
-    return `<!-- lgf-portable: 1 -->\n\n\`\`\`dot\n${toDot(graph)}\`\`\`\n\n${toMarkdown(graph)}`;
   }
 
   function mergeMarkdownNotes(graph, markdown) {
@@ -880,6 +796,5 @@
     throw new Error('Choose an LGF, Excalidraw, Obsidian Markdown, or DOT file.');
   }
 
-  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, toDot, toMarkdown, toPortable,
-    mergeMarkdownNotes, hydrateAssets, readOutline });
+  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, readOutline });
 }(typeof window === 'undefined' ? globalThis : window));

@@ -125,8 +125,7 @@
     return new Blob([...local, ...central, end], { type: 'application/zip' });
   }
 
-  async function createBundle(graph, mode = 'lgf') {
-    if (mode !== 'lgf' && mode !== 'portable') throw new Error('Choose LGF or portable Markdown for this ZIP.');
+  async function createBundle(graph) {
     const entries = [];
     const assets = [];
     const used = new Set();
@@ -149,9 +148,8 @@
           ? { sourceReference: metadata.reference } : {}), reference }]);
     }
     const view = { ...graph, assets: Object.fromEntries(assets) };
-    const portable = mode === 'portable';
-    const filename = `${fileName(graph.title, 'Untitled graph')}${portable ? '.graph.md' : '.lgf'}`;
-    const document = portable ? root.LGFFormats.toPortable(view) : root.LGFFormats.serializeGraph(view);
+    const filename = `${fileName(graph.title, 'Untitled graph')}.lgf`;
+    const document = root.LGFFormats.serializeGraph(view);
     return makeZip([[filename, utf8.encode(document)], ...entries]);
   }
 
