@@ -16,7 +16,10 @@
 
   function localModelURL(modelURL) {
     const path = modelURL || 'search-model.js';
-    return scriptURL ? new URL(path, scriptURL).href : path;
+    if (!scriptURL) return path;
+    const url = new URL(path, scriptURL);
+    if (!modelURL) url.search = new URL(scriptURL).search;
+    return url.href;
   }
 
   function loadArtifact({ model, modelURL } = {}) {

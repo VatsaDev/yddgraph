@@ -81,7 +81,7 @@ def public_file(cache, url):
     return source, digest
 
 
-def wordnet_pairs(cache, seed):
+def wordnet_entries(cache):
     source, digest = public_file(cache, SOURCE)
     if digest != '9ca6d1dcb75f822fdd66617f7d9da48142ace38dd544d6ad5e2feca1674ad3fe':
         raise ValueError('The cached WordNet release does not have the expected checksum.')
@@ -104,6 +104,11 @@ def wordnet_pairs(cache, seed):
                     if len(text) >= 3:
                         glosses[element.get('id')] = text
                 element.clear()
+    return lemmas, glosses, digest
+
+
+def wordnet_pairs(cache, seed):
+    lemmas, glosses, digest = wordnet_entries(cache)
     rng = random.Random(seed)
     training, unused_eval = [], []
     for key, synonyms in lemmas.items():

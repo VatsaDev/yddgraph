@@ -1,0 +1,49 @@
+# Development query and relevant passage. These authored pairs are separate from the original training and test texts.
+How should the road climb a steep hillside without exhausting pack animals?	Switchbacks lengthen the route but give each stretch a gentler grade for loaded mules.
+Ideas for controlling who can enter a city without walling in the river	Each bridge has a gatehouse. A chain across the water stops barges from bypassing the tollkeepers.
+What would nobles use to tell customers which artisans they trust?	A guild seal on finished wares certifies the workshop and gives buyers a place to bring complaints.
+Need a way to convey that the party has been here before	Leave earlier landmarks intact while showing subtle traces left by the group, such as a repaired sign or a worn shortcut.
+How can a village survive an entire winter with no shipments?	Store grain in dry communal bins, preserve vegetables in brine, and plan fuel allotments before the passes close.
+I need a punishment that makes the character an outsider overnight	Exile removes their right to return home. Former neighbors can face penalties for sheltering them.
+What makes basic coins trusted across rival territories?	Merchants weigh silver and test its purity. Consistent mint marks reduce the need to assay every payment.
+How would a traveling band know which forest creatures are nearby?	Tracks, feathers, dropped fur, and fresh scat identify animals before a sighting.
+Why does a clearing go quiet immediately before something dangerous arrives?	Small birds stop alarm calls and take cover when a predator moves through the canopy.
+Can a location have tides without scenery constantly changing underwater?	Use a narrow rising strip along the coast to flood crossings and reveal shoals while leaving the mainland unchanged.
+What natural process slowly adds land where a great river meets the sea?	Sediment settles as the current slackens near the coast, building branching channels and marshy islands into a delta.
+I want cliffs that fail suddenly after repeated cold nights	Water freezes in fractures and expands. Repeated frost wedging loosens blocks until a rockfall occurs.
+What could keep a new player from wasting rare ingredients by mistake?	Show the recipe cost and resulting item clearly. Require confirmation when an action consumes scarce components.
+How do I hint a button is usable using something other than color?	An outline, an icon change, and a readable focus indicator distinguish available controls for more players.
+What makes a quiet hallway sound enormous?	Long reverberation tails and pronounced reflections suggest a stone chamber with high ceilings.
+How do I make conversations readable without covering the map?	Place small subtitle panels near the lower edge and reserve fixed room for speaker names so the view stays clear.
+Can we preview a movement technique before deciding where to put obstacles?	Draw the predicted jump arc from the launch speed, gravity, and landing height to see the reachable platforms.
+What math tells me how quickly a thrown object slows in water?	Model fluid drag as resistance against velocity. Calibrate the coefficient with measurements at several speeds.
+I need to decide which planned features must happen in a strict sequence	Track dependencies between tasks, then calculate the critical path to find which delays determine the release date.
+What makes a bug report easy to hand to another developer?	Record reproduction steps, operating environment, expected output, and a small example that triggers the fault.
+How do I protect unsaved edits if someone's tab crashes?	Write a recovery snapshot locally after changes settle. On restart, offer to restore the last draft.
+Which source should I trust when several histories disagree?	Prefer primary evidence from witnesses near the event, cross-check dates, and record where accounts diverge.
+How can a study show that an effect came from a treatment?	Random assignment balances confounders. A control group shows what would have happened without the intervention.
+Why does the deep sky seem darker in remote countryside?	Artificial light scattered by the atmosphere brightens urban backgrounds and makes faint stars difficult to see.
+What eerie thing happens when the same side of a satellite always faces us?	Tidal locking synchronizes rotation and orbit. Observers usually see one hemisphere from the planet.
+How could an underground group communicate while staying out of sight?	Use dead drops to exchange brief messages. Separate couriers keep members from meeting one another directly.
+Need a believable reason the same spell has different results on different days	Link its strength to an environmental resource that fluctuates, such as wind, daylight, or pressure.
+What is a fair reward for exploring far away from the marked route?	Hidden landmarks can offer optional tools, stories, or shortcuts so curiosity gives a benefit without blocking progression.
+How can a tough enemy give players time to respond before attacking?	Telegraph the strike with anticipation animation, audible cues, and a consistent pause before impact.
+I want combat to feel dangerous while enemies remain individually weak	Let multiple opponents coordinate and flank. The threat comes from position and numbers rather than raw damage.
+How can mining leave a place less safe over time?	Removing supports increases the chance of tunnels collapsing. Drainage changes can destabilize surrounding ground.
+What makes a garden help local insects through the whole season?	Plant flowers with staggered blooming times and leave nesting habitat so pollinators get food and shelter year-round.
+What stops a household from losing its savings after an unexpected bill?	A reserve fund kept apart from daily spending covers short-notice expenses without needing a loan.
+How can a ship carry enough clean water for a long journey?	Use sealed tanks for storage and reduce spoilage through inspection. Plan daily consumption against the crew size.
+When might a council deliberately let two rivals govern the same place?	Power-sharing can avoid a new conflict by giving opposed groups defined responsibilities and mutual oversight.
+Why would an old language survive even after no one speaks it at home?	Ceremony and recordkeeping can preserve a liturgical language across generations even as everyday conversation changes.
+What kind of ceremony marks a young person's transition into adult responsibilities?	A rite of passage gives a community a public moment to recognize a new role and grant privileges.
+How does a merchant guild spread losses when a shipment never arrives?	Members can pay into a common fund that compensates owners after theft, shipwreck, or spoilage.
+How do I show a town getting richer without telling the player directly?	Workshops expand, buildings use better materials, and shops begin carrying specialized goods as demand grows.
+What makes food keep longer when preservation equipment is limited?	Salt, drying, and fermentation reduce conditions that let perishable ingredients spoil.
+Why does one heavy run make my next session harder the following day?	Recovery after intense effort requires time for muscles and energy stores to replenish before performance returns.
+How can a map show height without perspective or shading?	Contour lines connect points of equal elevation. Lines close together indicate a steep slope.
+What makes two people disagree about the meaning of the same negotiation?	Different incentives and assumptions can change how each party interprets a concession or a promise.
+How could a monster avoid detection even though it's much larger than its prey?	It can stay motionless in broken terrain and rely on camouflage while stalking targets near cover.
+What keeps a small settlement supplied when a road closes?	Establish multiple transport links and stock essential materials so damage to any one route does not isolate the community.
+How can the player learn a forbidden practice without joining the main faction?	A former member could reveal techniques through optional encounters and recovered records rather than formal initiation.
+What might make a city relocate even if the defenses are still intact?	Persistent shortages, flooding, or the loss of trade can make the old location unviable despite secure walls.
+How do you distinguish an omen from a prediction with evidence behind it?	A prediction ties a measurable outcome to known observations, while a sign interpreted symbolically has no comparable test.
