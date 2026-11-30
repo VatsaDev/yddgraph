@@ -187,7 +187,7 @@
       if (!path) continue;
       const [a, d] = path.points;
       const dx = d.x - a.x, dy = d.y - a.y, length = Math.hypot(dx, dy);
-      if (length < 160) continue;
+      if (length < 260) continue;
       const bend = Math.min(length * .09, length < 600 ? 24 : 47);
       for (const amount of [.9, -.9, .46, -.46, .18, -.18]) {
         const shift = bend * amount;
@@ -220,8 +220,8 @@
   function clusteredOrbit(graph) {
     const tree=forest(graph);
     if(!tree.edges.size || [...tree.nodes.values()].some(locked) || graph.edges.some(locked))return null;
-    const gap=Math.max(12,graph.settings?.nodeGap??39);
-    const pitch=Math.max(24,(graph.settings?.levelGap??84)*.69);
+    const gap=Math.max(12,graph.settings?.nodeGap??32);
+    const pitch=Math.max(24,(graph.settings?.levelGap??68)*.64);
     const rootPositions=new Map(),paths=new Map(),finalBoxes=new Map();
     const dimensions=new Map([...tree.nodes].map(([id,node])=>{
       const angle=Number(node.style?.angle)||0;
@@ -254,7 +254,7 @@
       for(const id of ids) {
         const children=tree.children.get(id)||[];
         const rank=depth.get(id), bearing=rotation.get(id);
-        const fan=rank===0?tau : Math.min(4.35,1.38+children.length*.26);
+        const fan=rank===0 ? tau : Math.min(children.length >= 12 ? 5.15 : 4.35,1.38+children.length*.28);
         let cursor=bearing-fan/2;
         const weights=children.map(child=>1+Math.sqrt(size.get(child))*.32);
         const sum=weights.reduce((a,b)=>a+b,0);
@@ -274,7 +274,9 @@
         const occupied=window.LGFLayout.spatialIndex(), routed=window.LGFLayout.spatialIndex();
         occupied.add(base);
         const layer=depth.get(parent);
-        const ordered=items.slice().sort((a,b)=>size.get(b)-size.get(a));
+        const dense = items.length >= 12;
+        const ordered=items.slice().sort((a,b)=>size.get(b)-size.get(a) ||
+          (dense ? dimensions.get(b).w - dimensions.get(a).w : 0));
         // A subtree reserves the approach into its root so the incoming edge stays clear when it is placed.
         const approachAngle=rotation.get(parent);
         const intake={x:-Math.cos(approachAngle)*1e6,y:-Math.sin(approachAngle)*1e6};
@@ -282,10 +284,15 @@
         for(const id of ordered) {
           const child=plans.get(id), {angle,width,lo,index}=meta.get(id);
           const own=dimensions.get(id), parentSize=dimensions.get(parent);
-          const distanceAlong = (a,dims) => (dims.w*Math.abs(Math.cos(a))+dims.h*Math.abs(Math.sin(a)))/2;
-          const closeness=layer===0? pitch*2.7 : pitch*(.72+1.45/(layer+1));
-          const tier=items.length>=5 && size.get(id)===1 ? index%3*gap*.56 : 0;
-          const preferred=closeness*(.83+.34*random(id,319))+tier+Math.sqrt(size.get(id))*pitch*.22;
+          const distanceAlong = (angle, dimensions) => {
+            const x = Math.abs(Math.cos(angle)), y = Math.abs(Math.sin(angle));
+            const face = Math.min(dimensions.w / (2 * x), dimensions.h / (2 * y));
+            return face * .76 + (dimensions.w * x + dimensions.h * y) * .12;
+          };
+          const closeness=layer===0? pitch*2.35 : pitch*(.64+1.26/(layer+1));
+          const tier=items.length>=5 && size.get(id)===1 ? index%3*gap*.39 : 0;
+          const compressedLeaf = dense && size.get(id) === 1;
+          const preferred=closeness*(compressedLeaf ? .68 : 1)*(.83+.34*random(id,319))+tier+Math.sqrt(size.get(id))*pitch*.22;
           let choice;
           const childBoxes=[...child.boxes.values()], childLines=[...child.lines.values()];
           function attempt(theta,length) {
@@ -355,7 +362,8 @@
             get length(){return choice.length;},
             compress(){
               const previous=choice;
-              const minimum=preferred+distanceAlong(previous.theta,own)+distanceAlong(previous.theta,parentSize);
+              const minimum=(compressedLeaf ? gap*.66 : preferred)+
+                distanceAlong(previous.theta,own)+distanceAlong(previous.theta,parentSize);
               if(previous.length-minimum<gap) return;
               install(previous,false);
               choice=null;
@@ -371,9 +379,9 @@
             },
           });
         }
-        if(exact) {
+        if(exact || dense) {
           // Start from disjoint sectors, then pull the finished subtrees inward without losing clearance.
-          for(let pass=0;pass<2;pass++) {
+          for(let pass=0;pass<(dense ? 3 : 2);pass++) {
             placements.sort((a,b)=>b.length-a.length);
             for(const move of placements) move.compress();
           }
@@ -419,7 +427,9 @@
     return {deltas,paths};
   }
 
-  function plan(graph) {
+  function plan(graph, { keepSpacing = false } = {}) {
+    const spacing = !keepSpacing && graph.settings?.nodeGap === 39 && graph.settings?.levelGap === 84
+      ? { nodeGap: 32, levelGap: 68 } : null;
     const sizes = new Map();
     const nodes = graph.nodes.map(node => {
       if (graph.extras?.source !== 'excalidraw' || !node.source || locked(node)) return node;
@@ -441,8 +451,8 @@
       sizes.set(node.id,{w,h});
       return { ...node,w,h };
     });
-    const result = clusteredOrbit({ ...graph,nodes });
-    return result && { ...result,sizes };
+    const result = clusteredOrbit({ ...graph, nodes, settings: { ...graph.settings, ...spacing } });
+    return result && { ...result, sizes, spacing };
   }
 
   window.LGFRootedLayout = { plan, rootOrphans, directedEdges };

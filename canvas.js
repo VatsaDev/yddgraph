@@ -7,7 +7,7 @@
   const MIN = .0001;
   const MAX = 5;
   const DOUBLE_TAP_DELAY = 450;
-  const STRAIGHT_ARROW_LIMIT = 160;
+  const STRAIGHT_ARROW_LIMIT = 260;
   const SINGLE_CURVE_LIMIT = 600;
   const ZERO = { x: 0, y: 0 };
   const palette = {
@@ -1390,7 +1390,9 @@
         const original = String(source?.originalText ?? source?.text ?? "");
         const unchanged = value.replace(/\r\n/g, "\n").trim() === original.replace(/\r\n/g, "\n").trim();
         const narrower = textOnly && Number.isFinite(source?.width) && available < source.width - .01;
-        const lines = unchanged && source?.text && !narrower ? String(source.text).split(/\r?\n/) : wrap(ctx, value, available);
+        const shortLabel = textOnly && !node.body && value.length <= 26 && !value.includes("\n");
+        const lines = shortLabel ? [value] :
+          unchanged && source?.text && !narrower ? String(source.text).split(/\r?\n/) : wrap(ctx, value, available);
         layout = { label: node.label, body: node.body, width: available, font, source, lines };
         this.textLayouts.set(node, layout);
       }

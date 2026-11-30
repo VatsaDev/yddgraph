@@ -7,7 +7,7 @@
   const layout = window.LGFLayout;
   const rootedLayout = window.LGFRootedLayout;
   const attachments = window.LGFAttachments;
-  const defaults = { nodeGap: 39, levelGap: 84, gridSize: 16, snap: true, autoSpace: true };
+  const defaults = { nodeGap: 32, levelGap: 68, gridSize: 16, snap: true, autoSpace: true };
   const palette = ['#585858', '#747474', '#8b8b8b', '#444444', '#696969', '#929292'];
   const historyLimit = 70;
   const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -36,7 +36,7 @@
   let saveTimer;
   let importToken = 0;
   let saving = false;
-  let savedAssets;
+  const savedAssets = new Map();
   let editing;
   let inlineEdit;
   let contextMenu;
@@ -55,6 +55,10 @@
   let driveFile = freshDriveFile();
   let driveClient, driveAccount;
   let localInfo = 'Local workspace', driveInfo = '';
+  let tabs = [{ id: uid(), graph }];
+  let activeTabId = tabs[0].id;
+  let closedTabs = [];
+  let renderedTabs;
   const queuedDocuments = new Set();
   const assetHashes = new WeakMap();
   const driveQueue = drive.createQueue({ write: writeDrive, status: updateDriveSave, available: () => driveClient?.active() });
@@ -164,13 +168,27 @@
   async function save() {
     try {
       const db = await getDb();
+      captureActiveTab();
       const tx = db.transaction('workspaces', 'readwrite');
       const store = tx.objectStore('workspaces');
-      const { assets, ...document } = graph;
-      if (assets !== savedAssets) store.put(assets, 'assets');
-      store.put({ graph: { ...document, viewport: canvas.getViewport() }, collapsed: Array.from(collapsed), drive: driveFile }, 'latest');
+      const changed = new Map();
+      function serializeTab(tab) {
+        const { assets, ...document } = tab.graph;
+        if (assets !== savedAssets.get(tab.id)) {
+          store.put(assets || {}, 'tab-assets/' + tab.id);
+          changed.set(tab.id, assets);
+        }
+        return { id: tab.id, graph: document, collapsed: tab.collapsed, outlineFolded: tab.outlineFolded,
+          selection: tab.selection, query: tab.query, drive: tab.drive };
+      }
+      const open = tabs.map(serializeTab), closed = closedTabs.map(serializeTab);
+      const present = new Set([...open, ...closed].map(tab => tab.id));
+      const unused = [...savedAssets.keys()].filter(id => !present.has(id));
+      for (const id of unused) store.delete('tab-assets/' + id);
+      store.put({ active: activeTabId, open, closed }, 'tabs-v1');
       await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error); });
-      savedAssets = assets;
+      for (const [id, assets] of changed) savedAssets.set(id, assets);
+      for (const id of unused) savedAssets.delete(id);
       localInfo = 'Saved locally';
     } catch {
       localInfo = 'Session only';
@@ -188,18 +206,25 @@
   async function loadSaved() {
     try {
       const db = await getDb();
-      const store = db.transaction('workspaces').objectStore('workspaces');
-      const read = key => new Promise((resolve, reject) => {
+      const read = (store, key) => new Promise((resolve, reject) => {
         const request = store.get(key);
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
       });
-      const [saved, assets] = await Promise.all([read('latest'), read('assets')]);
-      if (saved?.graph && assets) {
-        saved.graph.assets = assets;
-        savedAssets = assets;
+      const store = db.transaction('workspaces').objectStore('workspaces');
+      const [session, saved, assets] = await Promise.all(['tabs-v1', 'latest', 'assets'].map(key => read(store, key)));
+      if (session?.open?.length) {
+        const assetStore = db.transaction('workspaces').objectStore('workspaces');
+        await Promise.all([...session.open, ...(session.closed || [])].map(async tab => {
+          tab.graph.assets = await read(assetStore, 'tab-assets/' + tab.id) || {};
+          savedAssets.set(tab.id, tab.graph.assets);
+        }));
+        return session;
       }
-      return saved;
+      if (!saved?.graph) return null;
+      const id = uid();
+      saved.graph.assets = assets || {};
+      return { active: id, open: [{ id, ...saved }], closed: [] };
     } catch {
       localInfo = 'Session only';
       renderSaveState();
@@ -208,8 +233,12 @@
   }
 
   function driveSnapshot() {
-    return { ...graph, viewport: canvas.getViewport(), nodes: clone(graph.nodes), edges: clone(graph.edges),
-      settings: { ...graph.settings }, assets: graph.assets };
+    return copyDriveGraph(graph, canvas.getViewport());
+  }
+
+  function copyDriveGraph(source, viewport = source.viewport) {
+    return { ...source, viewport, nodes: clone(source.nodes), edges: clone(source.edges),
+      settings: { ...source.settings }, assets: source.assets };
   }
 
   function saveDriveDraft(doc, graphSnapshot) {
@@ -240,6 +269,16 @@
     const snapshot = driveSnapshot();
     driveQueue.freeze(doc, snapshot);
     saveDriveDraft(doc, snapshot);
+  }
+
+  function queueOtherDriveTabs() {
+    for (const tab of [...tabs, ...closedTabs]) {
+      const doc = tab.drive;
+      if (tab.id === activeTabId || !doc?.dirty || doc.conflict || doc.owner !== driveAccount?.permissionId ||
+          queuedDocuments.has(doc.key)) continue;
+      queuedDocuments.add(doc.key);
+      driveQueue.enqueue(doc, () => copyDriveGraph(tab.graph));
+    }
   }
 
   async function loadDriveDrafts() {
@@ -284,7 +323,7 @@
     if (signature && !doc.pack.ref.version) {
       const images = await bundles.createBundle({ title: 'Graph images', nodes: [], edges: [], assets: media });
       await client.write(doc.pack.ref, images, { name: name + ' · images.lgf.zip', appProperties: { yddgraph: 'media-v1' } });
-    }
+    } else if (signature) await client.organize(doc.pack.ref, 'media-v1');
     if (!signature) doc.pack = null;
     const assets = Object.fromEntries(Object.entries(media).map(([id, asset]) => {
       const { dataURL, ...metadata } = asset || {};
@@ -302,11 +341,14 @@
       doc.dirty = false;
       queuedDocuments.delete(doc.key);
       saveDriveDraft(doc, null);
-    } else if (phase === 'error' && error.status === 409) {
-      doc.conflict = true;
-      queuedDocuments.delete(doc.key);
+    } else if (phase === 'error') {
+      if (error.status === 409) doc.conflict = true;
+      if (!driveQueue.has(doc)) queuedDocuments.delete(doc.key);
+      const tab = [...tabs, ...closedTabs].find(item => item.drive === doc);
       if (doc === driveFile) saveDriveDraft(doc, driveSnapshot());
+      else if (tab) saveDriveDraft(doc, copyDriveGraph(tab.graph));
     }
+    if (phase === 'saved' || phase === 'error') scheduleSave(false);
     if (doc !== driveFile) return;
     driveInfo = phase === 'saved' ? 'Saved to Drive' : phase === 'syncing' ? 'Saving to Drive…' :
       phase === 'queued' ? 'Drive save queued' : driveClient?.active() ? 'Drive save paused' : 'Reconnect Drive to sync';
@@ -317,7 +359,6 @@
       renderDriveAccess();
     }
     if (phase === 'saved' && $('driveDialog').open) void refreshDriveList();
-    if (phase === 'saved' || phase === 'error') scheduleSave(false);
   }
 
   function driveMessage(message = '') {
@@ -332,7 +373,8 @@
     hide('driveFiles', !connected);
     hide('driveCopy', !driveFile.conflict);
     $('driveSave').disabled = !!driveFile.conflict;
-    setText('driveAccount', connected ? (driveAccount?.displayName || 'Google Drive connected') : 'Store graphs and their images in your Drive.');
+    setText('driveAccount', connected ? `${driveAccount?.displayName || 'Google Drive'} · .yddgraph` :
+      'Graphs and their images are saved in .yddgraph.');
   }
 
   async function refreshDriveList() {
@@ -367,7 +409,21 @@
   }
 
   async function openDriveGraph(listItem) {
-    if (driveFile.ref.id === listItem.id && driveFile.dirty && !driveFile.conflict) {
+    const matches = tab => {
+      const doc = tab.id === activeTabId ? driveFile : tab.drive;
+      return doc?.ref.id === listItem.id && doc.owner === driveAccount?.permissionId && !doc.conflict;
+    };
+    const existing = tabs.find(matches);
+    if (existing) {
+      importToken++;
+      switchTab(existing);
+      $('driveDialog').close();
+      return;
+    }
+    const closed = closedTabs.find(matches);
+    if (closed) {
+      importToken++;
+      restoreClosedTab(closed);
       $('driveDialog').close();
       return;
     }
@@ -388,8 +444,7 @@
       const checked = await client.meta(file.id);
       if (token !== importToken || client !== driveClient) return;
       if (checked.file.version !== file.version) throw new Error('This graph changed while opening. Open it again for the latest version.');
-      record();
-      installGraph(incoming, { drive: { ...freshDriveFile(), owner: account.permissionId,
+      openTab(incoming, { drive: { ...freshDriveFile(), owner: account.permissionId,
         ref: { id: file.id, version: file.version }, pack: assetId ?
           { signature: file.appProperties.assetHash, ref: { id: assetId, version: 'stored' } } : null } });
       driveInfo = 'Saved to Drive';
@@ -432,6 +487,7 @@
       try { localStorage.setItem('yddgraph-google-client-id', id); } catch {}
       driveMessage();
       renderDriveAccess();
+      queueOtherDriveTabs();
       await loadDriveDrafts();
       if (driveFile.dirty || !driveFile.ref.version) queueDriveSave();
       else driveInfo = 'Drive connected';
@@ -472,6 +528,7 @@
     renderProperties();
     hide('emptyCanvas', graph.nodes.length > 0 || graph.edges.length > 0);
     setValue('graphTitle', graph.title);
+    renderGraphTabs();
     setText('nodeCount', `${graph.nodes.length.toLocaleString()} ${graph.nodes.length === 1 ? 'node' : 'nodes'}`);
     setText('edgeCount', `${graph.edges.length.toLocaleString()} ${graph.edges.length === 1 ? 'connection' : 'connections'}`);
     setValue('nodeGap', graph.settings.nodeGap);
@@ -1028,7 +1085,8 @@
       setValue('edgeColor', colorValue(edge.color || edge.style?.strokeColor));
       setText('edgeFrom', tree.nodes.has(edge.from) ? nodeName(tree.nodes.get(edge.from)) : 'Free endpoint');
       setText('edgeTo', tree.nodes.has(edge.to) ? nodeName(tree.nodes.get(edge.to)) : 'Free endpoint');
-      if ($('edgeResetRoute')) $('edgeResetRoute').disabled = !(edge.points?.length || edge.waypoints?.length || Object.keys(edge.anchors || {}).length) || !edge.from || !edge.to;
+      if ($('edgeResetRoute')) $('edgeResetRoute').disabled = !(edge.layoutPath || edge.points?.length ||
+        edge.waypoints?.length || Object.keys(edge.anchors || {}).length) || !edge.from || !edge.to;
     }
   }
 
@@ -1293,8 +1351,8 @@
     delete edge.layoutPath;
   }
 
-  function planLayout(graph, scope, arrange = true) {
-    const plan = !scope && arrange && rootedLayout.plan(graph);
+  function planLayout(graph, scope, arrange = true, keepSpacing = false) {
+    const plan = !scope && arrange && rootedLayout.plan(graph, { keepSpacing });
     return plan || { deltas: layout.formatNodes(graph, scope, arrange), paths: new Map(), sizes: new Map() };
   }
 
@@ -1310,17 +1368,18 @@
   function applyLayout(settings) {
     const scope = boxedNodes.size ? boxedNodes : null;
     const requested = settings ? { ...graph, settings: { ...graph.settings, ...settings } } : graph;
-    const { deltas, paths, sizes } = planLayout(requested, scope);
+    const { deltas, paths, sizes, spacing } = planLayout(requested, scope, true, Boolean(settings));
     const newPaths = graph.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
     const rebuild = graph.edges.filter(edge => edge.source?.type === 'arrow' && edge.from && edge.to &&
       (!scope || scope.has(edge.from) && scope.has(edge.to)) && editableEdge(edge) && hasEdgeRoute(edge));
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
-    if (!deltas.size && !sizes.size && !changedSettings && !rebuild.length && !newPaths) {
+    if (!deltas.size && !sizes.size && !spacing && !changedSettings && !rebuild.length && !newPaths) {
       status(scope ? 'The selected boxes are already spaced' : 'No layout changes needed');
       return;
     }
     change(() => {
       if (changedSettings) Object.assign(graph.settings, settings);
+      if (spacing) Object.assign(graph.settings, spacing);
       for (const edge of rebuild) resetEdgeRoute(edge);
       installSizes(sizes);
       canvas.moveNodes(deltas, { carryLooseEnds: true });
@@ -1358,16 +1417,17 @@
     const withinScope = edge => (edge.from || edge.to) && (!scope ||
       (!edge.from || scope.has(edge.from)) && (!edge.to || scope.has(edge.to)));
     const arrange = projected.edges.some(edge => edge.kind === 'tree' && edge.from && edge.to && withinScope(edge));
-    const { deltas, paths, sizes } = planLayout(projected, scope, arrange);
+    const { deltas, paths, sizes, spacing } = planLayout(projected, scope, arrange);
     const newPaths = projected.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
     const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && editableEdge(edge) && hasEdgeRoute(edge)).map(edge => edge.id));
-    if (!repaired.size && !redundant.size && !deltas.size && !sizes.size && !rebuild.size && !inferred.size && !attached.length &&
+    if (!repaired.size && !redundant.size && !deltas.size && !sizes.size && !spacing && !rebuild.size && !inferred.size && !attached.length &&
         !oriented.size && !newPaths) {
       status(scope ? 'No fixes needed in the selection' : 'No graph fixes needed');
       return;
     }
     change(() => {
       graph.edges = projected.edges;
+      if (spacing) Object.assign(graph.settings, spacing);
       if (selection.kind === 'edge' && redundant.has(selection.id)) selection = { kind: 'node', id: null };
       for (const edge of graph.edges) {
         if (rebuild.has(edge.id)) resetEdgeRoute(edge);
@@ -1500,10 +1560,137 @@
     canvas.fit(parent ? [parent, ...nodes] : nodes);
   }
 
+  function captureActiveTab() {
+    const tab = tabs.find(item => item.id === activeTabId);
+    if (!tab) return;
+    graph.viewport = canvas.getViewport();
+    Object.assign(tab, {
+      graph, drive: driveFile, past, future,
+      selection: { ...selection }, boxed: [...boxedNodes],
+      collapsed: [...collapsed], outlineFolded: [...outlineFolded], query: $('outlineSearch').value,
+    });
+  }
+
+  function finishTab() {
+    finishInlineEdit();
+    finishEditing();
+    closeContextMenu();
+    canvas.cancelConnection();
+    canvas.cancelMarquee();
+    captureActiveTab();
+    preserveDriveDraft();
+  }
+
+  function activateTab(tab, focus = false) {
+    activeTabId = tab.id;
+    installGraph(tab.graph, tab);
+    scheduleSave(false);
+    if (driveClient?.active() && driveFile.dirty && !driveFile.conflict) queueDriveSave();
+    if (focus) $('graph-tab-' + tab.id)?.focus({ preventScroll: true });
+    $('graph-tab-' + tab.id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function switchTab(tab, focus = false) {
+    if (!tab) return;
+    if (tab.id === activeTabId) {
+      if (focus) $('graph-tab-' + tab.id)?.focus({ preventScroll: true });
+      return;
+    }
+    finishTab();
+    activateTab(tab, focus);
+  }
+
+  function emptyWorkspace() {
+    return !graph.nodes.length && !graph.edges.length && !Object.keys(graph.assets).length &&
+      graph.title === 'Untitled graph' && !driveFile.ref.id && !past.length;
+  }
+
+  function openTab(incoming, state = {}, reuseEmpty = true) {
+    finishTab();
+    const tab = { id: uid(), graph: incoming, ...state };
+    const at = tabs.findIndex(item => item.id === activeTabId);
+    if (reuseEmpty && emptyWorkspace()) tabs.splice(at, 1, tab);
+    else tabs.splice(at + 1, 0, tab);
+    activateTab(tab);
+  }
+
+  function closeGraphTab(tab) {
+    const index = tabs.indexOf(tab);
+    if (index < 0) return;
+    const wasActive = tab.id === activeTabId;
+    if (wasActive) finishTab();
+    if (tab.graph.nodes.length || tab.graph.edges.length || Object.keys(tab.graph.assets || {}).length ||
+      tab.graph.title !== 'Untitled graph' || tab.drive?.ref.id) closedTabs.push(tab);
+    tabs.splice(index, 1);
+    if (!tabs.length) tabs.push({ id: uid(), graph: blankGraph() });
+    if (wasActive) activateTab(tabs[Math.min(index, tabs.length - 1)], true);
+    else {
+      renderGraphTabs();
+      scheduleSave(false);
+    }
+  }
+
+  function reopenGraphTab() {
+    const tab = closedTabs.at(-1);
+    if (tab) restoreClosedTab(tab);
+  }
+
+  function restoreClosedTab(tab) {
+    finishTab();
+    closedTabs.splice(closedTabs.indexOf(tab), 1);
+    if (emptyWorkspace()) tabs.splice(tabs.findIndex(item => item.id === activeTabId), 1, tab);
+    else tabs.push(tab);
+    activateTab(tab, true);
+  }
+
+  function renderGraphTabs() {
+    const titles = tabs.map(tab => [tab.id, (tab.id === activeTabId ? graph : tab.graph).title || 'Untitled graph']);
+    const signature = JSON.stringify([activeTabId, titles, !!closedTabs.length]);
+    if (renderedTabs === signature) return;
+    renderedTabs = signature;
+    const list = $('graphTabs');
+    const focus = list.contains(document.activeElement) ? document.activeElement.id : '';
+    list.replaceChildren(...titles.map(([id, title], index) => {
+      const tab = tabs[index];
+      const wrapper = document.createElement('div'), name = document.createElement('button'), close = document.createElement('button');
+      wrapper.className = 'graph-tab';
+      wrapper.setAttribute('role', 'presentation');
+      name.id = 'graph-tab-' + id;
+      name.type = close.type = 'button';
+      name.className = 'graph-tab-name';
+      close.className = 'graph-tab-close';
+      name.textContent = name.title = title;
+      close.textContent = '×';
+      close.setAttribute('aria-label', 'Close ' + title);
+      close.title = 'Close graph tab';
+      name.setAttribute('role', 'tab');
+      name.setAttribute('aria-selected', String(id === activeTabId));
+      name.setAttribute('aria-controls', 'graphWorkspace');
+      name.tabIndex = id === activeTabId ? 0 : -1;
+      close.tabIndex = -1;
+      name.addEventListener('click', () => switchTab(tab, true));
+      close.addEventListener('click', () => closeGraphTab(tab));
+      name.addEventListener('keydown', event => {
+        const keys = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+          Home: 0, End: tabs.length - 1 };
+        if (!Object.hasOwn(keys, event.key) && event.key !== 'Delete') return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Delete') closeGraphTab(tab);
+        else switchTab(tabs[keys[event.key]], true);
+      });
+      wrapper.append(name, close);
+      return wrapper;
+    }));
+    $('graphWorkspace').setAttribute('aria-labelledby', 'graph-tab-' + activeTabId);
+    hide('reopenGraphButton', !closedTabs.length);
+    if (focus) $(focus)?.focus({ preventScroll: true });
+  }
+
   function installGraph(incoming, savedState) {
-    if (saving) preserveDriveDraft();
     driveFile = savedState?.drive || freshDriveFile();
-    driveInfo = driveFile.owner && !driveClient?.active() ? 'Reconnect Drive to sync' : '';
+    driveInfo = driveFile.owner && !driveClient?.active() ? 'Reconnect Drive to sync' :
+      driveFile.conflict ? 'Drive save paused' : driveFile.ref.version ? 'Saved to Drive' : '';
     renderSaveState();
     graph = { ...incoming, settings: { ...defaults, ...incoming.settings }, assets: incoming.assets || {} };
     lastVisualAssets = [];
@@ -1513,15 +1700,18 @@
       if (!Number.isFinite(value) || value <= 0 || value > maximum) graph.settings[key] = defaults[key];
     }
     collapsed = new Set(savedState?.collapsed || []);
-    outlineFolded = new Set();
+    outlineFolded = new Set(savedState?.outlineFolded || []);
+    past = savedState?.past || [];
+    future = savedState?.future || [];
+    preDrag = null;
     tree = layout.hierarchy(graph);
-    if (graph.nodes.length > 300) {
+    if (!savedState?.outlineFolded && graph.nodes.length > 300) {
       for (const id of tree.order) if (tree.depth.get(id) >= 1 && tree.children.has(id)) outlineFolded.add(id);
     }
-    selection = { id: tree.roots[0] || null, kind: 'node' };
-    boxedNodes.clear();
-    if ($('outlineSearch')) $('outlineSearch').value = '';
-    canvas.setGraph(graph, { viewport: graph.viewport });
+    selection = savedState?.selection ? { ...savedState.selection } : { id: tree.roots[0] || null, kind: 'node' };
+    boxedNodes = new Set(savedState?.boxed || []);
+    $('outlineSearch').value = savedState?.query || '';
+    canvas.setGraph(graph, { viewport: graph.viewport || { x: 0, y: 0, zoom: 1 } });
     refresh();
     if (!graph.viewport && graph.nodes.length) canvas.fit();
     setTool('select');
@@ -1529,10 +1719,8 @@
 
   function newGraph() {
     importToken++;
-    record();
-    installGraph(blankGraph());
-    canvas.setViewport({ x: 0, y: 0, zoom: 1 });
-    scheduleSave();
+    openTab(blankGraph(), {}, false);
+    $('graph-tab-' + activeTabId)?.focus({ preventScroll: true });
     status('New graph');
   }
 
@@ -1547,8 +1735,7 @@
         ? await bundles.readBundle(file, file.name)
         : await format.readGraph(await file.text(), file.name, files.filter(candidate => candidate !== file));
       if (token !== importToken) return;
-      record();
-      installGraph(incoming);
+      openTab(incoming);
       scheduleSave();
       const assets = Object.values(graph.assets);
       const missing = assets.filter(asset => asset?.reference && !asset.dataURL).length;
@@ -1655,6 +1842,7 @@
         editing = { id, target, before: snapshot(), property, value: target[property], after };
       }
       target[property] = event.target.value;
+      if (id === 'graphTitle') renderGraphTabs();
       if (id === 'nodeBody') $('splitButton').disabled = !findBulletBlock(target.body || target.label || '');
       canvas.draw();
       scheduleSave();
@@ -1706,7 +1894,8 @@
     if (window.innerWidth <= 850) showPanel(panel, button, false);
   }
 
-  listen('newGraphButton', 'click', newGraph);
+  listen('addGraphTab', 'click', newGraph);
+  listen('reopenGraphButton', 'click', reopenGraphTab);
   listen('importButton', 'click', () => $('importInput').click());
   listen('importInput', 'change', event => {
     const files = Array.from(event.target.files);
@@ -1949,12 +2138,24 @@
   });
 
   async function start() {
-    const saved = await loadSaved();
-    if (saved?.graph?.nodes && past.length === 0 && importToken === 0) installGraph(saved.graph, saved);
-    else if (past.length === 0 && importToken === 0) installGraph(graph);
+    const session = await loadSaved();
+    const untouched = tabs.length === 1 && !closedTabs.length && !importToken && emptyWorkspace();
+    if (session?.open?.length) {
+      if (untouched) {
+        tabs = session.open;
+        closedTabs = session.closed || [];
+        activateTab(tabs.find(tab => tab.id === session.active) || tabs[0]);
+      } else {
+        captureActiveTab();
+        tabs = [...session.open, ...tabs];
+        if (session.closed?.length) closedTabs = [...session.closed, ...closedTabs];
+        renderGraphTabs();
+      }
+    } else if (untouched) installGraph(graph);
     saving = true;
-    if (saved) localInfo = 'Saved locally';
+    if (session) localInfo = 'Saved locally';
     renderSaveState();
+    scheduleSave(false);
   }
 
   document.addEventListener('visibilitychange', () => {
