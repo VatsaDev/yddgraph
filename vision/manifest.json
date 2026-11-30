@@ -17,5 +17,5 @@
     "quantization": "q8"
   },
   "adapter": "vision-adapter.json",
-  "adapterSha256": "a6b9cde2060f04f6bfd2f8004d274fee7ef25ca0f497082210bbf2073a23a808"
+  "adapterSha256": "f8d67839b68b7f250a2b2a4ed7823800bb3339094ab304f922a1711ab7f7cfe0"
 }
