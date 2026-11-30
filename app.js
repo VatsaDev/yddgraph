@@ -458,33 +458,28 @@
   }
 
   function openDriveDialog() {
-    let clientId = window.YDDGRAPH_GOOGLE_CLIENT_ID || '';
-    try { clientId ||= localStorage.getItem('yddgraph-google-client-id') || ''; } catch {}
-    $('driveClientId').value = clientId;
-    setText('driveOrigin', location.origin);
     driveMessage();
     renderDriveAccess();
     $('driveDialog').showModal();
     if (driveClient?.active()) void refreshDriveList();
     else {
       $('driveConnect').disabled = true;
-      drive.loadGoogle().then(() => { $('driveConnect').disabled = false; })
+      driveMessage('Loading Google sign-in…');
+      drive.prepare().then(() => { $('driveConnect').disabled = false; driveMessage(); })
         .catch(error => driveMessage(error.message));
     }
   }
 
   async function connectDrive() {
-    const id = $('driveClientId').value.trim();
     $('driveConnect').disabled = true;
     let client;
     try {
-      client = await drive.connect(id);
+      client = await drive.connect();
       const account = await client.identity();
       if (!account?.permissionId) throw new Error('Google Drive did not return an account identity.');
       driveClient?.disconnect();
       driveClient = client;
       driveAccount = account;
-      try { localStorage.setItem('yddgraph-google-client-id', id); } catch {}
       driveMessage();
       renderDriveAccess();
       queueOtherDriveTabs();

@@ -1,0 +1,47 @@
+name: Publish yddgraph
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: vars.GOOGLE_SIGN_IN_ENABLED == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Prepare static files and Google configuration
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.YDDGRAPH_GOOGLE_CLIENT_ID }}
+        run: |
+          mkdir _site
+          cp -- *.html *.css *.js *.svg .nojekyll _site/
+          if [ -d vision ]; then cp -R -- vision _site/; fi
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
+          const googleClientId = process.env.GOOGLE_CLIENT_ID || '';
+          if (!/^[a-z0-9_-]+\.apps\.googleusercontent\.com$/i.test(googleClientId)) {
+            throw new Error('Configure the YDDGRAPH_GOOGLE_CLIENT_ID repository secret before enabling Google sign-in deployment.');
+          }
+          writeFileSync('_site/google-config.json', JSON.stringify({ googleClientId }));
+          JS
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v5

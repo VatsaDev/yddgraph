@@ -349,6 +349,9 @@ input[type="color"]::-webkit-color-swatch, input[type="color"]::-moz-color-swatc
 .drive-dialog input { width: 100%; padding: 8px; color: var(--text); background: var(--field); border: 1px solid var(--strong-line); border-radius: 5px; }
 .drive-hint { color: var(--label); font-size: .82rem; line-height: 1.45; overflow-wrap: anywhere; }
 .drive-hint a { color: var(--accent-strong); }
+.google-sign-in.button { display: inline-flex; align-items: center; gap: 12px; min-height: 40px; padding: 10px 16px; color: #1f1f1f; background: #fff; border: 1px solid #747775; border-radius: 4px; font: 500 14px Arial, sans-serif; }
+.google-sign-in svg { flex-shrink: 0; }
+.google-sign-in.button:not(:disabled):hover { background: #f3f6fc; border-color: #747775; }
 .drive-toolbar { display: flex; flex-wrap: wrap; gap: 6px; }
 .drive-list { display: grid; gap: 3px; max-height: 44vh; overflow: auto; }
 .drive-list button { display: grid; min-width: 0; gap: 2px; padding: 8px; text-align: left; color: var(--text); background: var(--panel); border: 0; border-radius: 5px; }

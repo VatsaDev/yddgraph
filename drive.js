@@ -10,6 +10,40 @@
   const fields = 'id,name,version,modifiedTime,appProperties,trashed,parents,mimeType';
   const idPattern = /^[a-z0-9_-]+\.apps\.googleusercontent\.com$/i;
   let library;
+  let configuration;
+  let configuredClientId = '';
+
+  function loadConfiguration() {
+    const candidate = root.YDDGRAPH_GOOGLE_CLIENT_ID;
+    if (idPattern.test(candidate || '')) {
+      configuredClientId = candidate;
+      return Promise.resolve();
+    }
+    // Retain existing owner configurations while moving setup out of the UI.
+    try {
+      const previous = root.localStorage?.getItem('yddgraph-google-client-id');
+      if (idPattern.test(previous || '')) { configuredClientId = previous; return Promise.resolve(); }
+    } catch {}
+    if (!configuration) configuration = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch('./google-config.json', { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const config = await response.json();
+        if (!idPattern.test(config.googleClientId || '')) throw new Error();
+        configuredClientId = config.googleClientId;
+      } catch {
+        configuration = null;
+        throw new Error('Google sign-in has not been enabled for this site yet.');
+      } finally { clearTimeout(timer); }
+    })();
+    return configuration;
+  }
+
+  async function prepare() {
+    await Promise.all([loadConfiguration(), loadGoogle()]);
+  }
 
   function loadGoogle() {
     if (root.google?.accounts?.oauth2) return Promise.resolve();
@@ -42,8 +76,8 @@
     return /^[a-z0-9_-]+$/i.test(id || '');
   }
 
-  function connect(clientId) {
-    if (!idPattern.test(clientId)) return Promise.reject(new Error('Enter a Google OAuth web client ID.'));
+  function connect(clientId = configuredClientId) {
+    if (!idPattern.test(clientId)) return Promise.reject(new Error('Google sign-in has not been enabled for this site yet.'));
     const oauth = root.google?.accounts?.oauth2;
     if (!oauth) return Promise.reject(new Error('Google sign-in is still loading.'));
     return new Promise((resolve, reject) => {
@@ -265,5 +299,5 @@
     return Object.freeze({ enqueue, freeze, resume: arm, flush, has: key => entries.has(key), discard: key => entries.delete(key) });
   }
 
-  root.LGFDrive = Object.freeze({ loadGoogle, connect, createClient, createQueue, marker });
+  root.LGFDrive = Object.freeze({ loadGoogle, prepare, connect, createClient, createQueue, marker });
 }(typeof window === 'undefined' ? globalThis : window));
