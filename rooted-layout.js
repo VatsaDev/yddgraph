@@ -217,7 +217,7 @@
     }
   }
 
-  function clusteredOrbit(graph) {
+  function clusteredOrbit(graph, { outwardBearing = null, refine = true } = {}) {
     const tree=forest(graph);
     if(!tree.edges.size || [...tree.nodes.values()].some(locked) || graph.edges.some(locked))return null;
     const gap=Math.max(12,graph.settings?.nodeGap??32);
@@ -246,15 +246,16 @@
     }
     function pack(ids) {
       const root=ids[0], meta=new Map(), plans=new Map(), depth=new Map([[root,0]]);
-      rotation.set(root,random(root,116)*tau);
+      rotation.set(root,outwardBearing ?? random(root,116)*tau);
       for(let i=ids.length-1;i>=0;i--){
         const id=ids[i];
         size.set(id,1+(tree.children.get(id)||[]).reduce((sum,child)=>sum+size.get(child),0));
       }
       for(const id of ids) {
         const children=tree.children.get(id)||[];
-        const rank=depth.get(id), bearing=rotation.get(id);
-        const fan=rank===0 ? tau : Math.min(children.length >= 12 ? 5.15 : 4.35,1.38+children.length*.28);
+        const rank=depth.get(id),incoming=rotation.get(id);
+        const bearing=outwardBearing===null?incoming:outwardBearing+Math.atan2(Math.sin(incoming-outwardBearing),Math.cos(incoming-outwardBearing))*.55;
+        const fan=rank===0 && outwardBearing===null ? tau : Math.min(outwardBearing===null?(children.length >= 12 ? 5.15 : 4.35):2.8,1.38+children.length*.28);
         let cursor=bearing-fan/2;
         const weights=children.map(child=>1+Math.sqrt(size.get(child))*.32);
         const sum=weights.reduce((a,b)=>a+b,0);
@@ -418,6 +419,7 @@
           from:geometry(rootPositions.get(edge.from)),to:geometry(rootPositions.get(edge.to))});
       }
     }
+    if (refine) biasLabelOrbits(graph,tree,rootPositions,finalBoxes,paths,gap,pad);
     const deltas=new Map();
     for(const [id,node] of rootPositions){
       const before=tree.nodes.get(id),x=node.x-before.x,y=node.y-before.y;
@@ -425,6 +427,76 @@
     }
     easePaths(graph,paths,finalBoxes);
     return {deltas,paths};
+  }
+
+  function biasLabelOrbits(graph,tree,positions,boxes,paths,gap,pad) {
+    // Retain the complete image packing. Rebuild only maximal image-free
+    // branches, and validate them against every other box and connection.
+    if (paths.size !== graph.edges.length) return;
+    const descendants=new Map(),roots=new Map(),pure=new Map();
+    for (const component of tree.components) {
+      for (const id of component) roots.set(id,component[0]);
+      for (const id of component.slice().reverse()) {
+        const children=tree.children.get(id)||[];
+        descendants.set(id,[id,...children.flatMap(child=>descendants.get(child))]);
+        pure.set(id,positions.get(id).kind!=='image'&&children.every(child=>pure.get(child)));
+      }
+    }
+    function install(next) {
+      const proposed=new Map(positions),nextBoxes=new Map(),nextPaths=new Map();
+      for (const [id,node] of next) proposed.set(id,node);
+      const occupied=window.LGFLayout.spatialIndex(),routed=window.LGFLayout.spatialIndex();
+      for (const [id,node] of proposed) {
+        const old=positions.get(id),box=boxes.get(id),dx=node.x-old.x,dy=node.y-old.y;
+        const updated={...box,x:box.x+dx,y:box.y+dy,right:box.right+dx,bottom:box.bottom+dy};
+        if (![updated.x,updated.y,updated.right,updated.bottom].every(Number.isFinite) ||
+            occupied.overlaps(updated,padding(gap)).length) return false;
+        occupied.add(updated);nextBoxes.set(id,updated);
+      }
+      function port(id,toward) {
+        const point=center(proposed.get(id)),box=nextBoxes.get(id),dx=toward.x-point.x,dy=toward.y-point.y;
+        const scale=Math.min((box.right-box.x)/(2*Math.abs(dx)),(box.bottom-box.y)/(2*Math.abs(dy)));
+        return {x:point.x+dx*scale,y:point.y+dy*scale};
+      }
+      for (const edge of graph.edges) {
+        const from=proposed.get(edge.from),to=proposed.get(edge.to);
+        const a=port(edge.from,center(to)),b=port(edge.to,center(from)),span=segmentBox(a,b,edge.id);
+        if (![a.x,a.y,b.x,b.y].every(Number.isFinite) ||
+            occupied.overlaps(span,padding(pad)).some(box=>box.id!==edge.from&&box.id!==edge.to&&hitsBox(a,b,box,pad)) ||
+            routed.overlaps(span,padding(pad)).some(line=>segmentsMeet(a,b,line.a,line.b))) return false;
+        routed.add({...span,a,b});
+        nextPaths.set(edge.id,{...paths.get(edge.id),points:[a,b],curve:false,from:geometry(from),to:geometry(to)});
+      }
+      for (const [id,node] of proposed) positions.set(id,node);
+      for (const [id,box] of nextBoxes) boxes.set(id,box);
+      for (const [id,path] of nextPaths) paths.set(id,path);
+      return true;
+    }
+    const groups=[...positions.keys()].filter(id=>pure.get(id)&&(!pure.get(tree.parent.get(id))||tree.parent.get(id)===roots.get(id))&&
+      id!==roots.get(id)&&descendants.get(id).length>=4).sort((a,b)=>descendants.get(b).length-descendants.get(a).length);
+    for (const hub of groups) {
+      const members=new Set(descendants.get(hub)),pivot=center(positions.get(hub)),root=center(positions.get(roots.get(hub)));
+      const radial=Math.atan2(pivot.y-root.y,pivot.x-root.x);
+      const parent=center(positions.get(tree.parent.get(hub)));
+      const approach=Math.atan2(pivot.y-parent.y,pivot.x-parent.x);
+      const deviation=Math.atan2(Math.sin(approach-radial),Math.cos(approach-radial));
+      const bearing=radial+Math.max(-1,Math.min(1,deviation))*.65;
+      const local={...graph,nodes:[...members].map(id=>positions.get(id)),edges:graph.edges.filter(edge=>members.has(edge.from)&&members.has(edge.to))};
+      const plan=clusteredOrbit(local,{outwardBearing:bearing,refine:false});
+      if (!plan) continue;
+      const along={x:Math.cos(bearing),y:Math.sin(bearing)};
+      let installed=false;
+      for (const length of [0,gap*3,gap*6,gap*9,gap*12,gap*16]) {
+        for (const side of [0,-gap*2,gap*2]) {
+          const next=new Map([...members].map(id=>{
+            const node=positions.get(id),delta=plan.deltas.get(id)||{x:0,y:0};
+            return [id,{...node,x:node.x+delta.x+along.x*length-along.y*side,y:node.y+delta.y+along.y*length+along.x*side}];
+          }));
+          if (install(next)) {installed=true;break;}
+        }
+        if (installed) break;
+      }
+    }
   }
 
   function plan(graph, { keepSpacing = false } = {}) {
@@ -455,5 +527,37 @@
     return result && { ...result, sizes, spacing };
   }
 
-  window.LGFRootedLayout = { plan, rootOrphans, directedEdges };
+  function validate(graph, plan) {
+    if (!plan || plan.paths.size!==graph.edges.length) return false;
+    const occupied=window.LGFLayout.spatialIndex(),routed=window.LGFLayout.spatialIndex();
+    const gap=Math.max(12,plan.spacing?.nodeGap??graph.settings?.nodeGap??32);
+    const nodes=new Map();
+    for (const original of graph.nodes) {
+      if (frame(original)) continue;
+      const node={...original,...plan.sizes?.get(original.id)},delta=plan.deltas.get(node.id)||{x:0,y:0};
+      node.x+=delta.x;node.y+=delta.y;
+      const angle=Number(node.style?.angle)||0,point=center(node);
+      const w=Math.abs(Math.cos(angle))*node.w+Math.abs(Math.sin(angle))*node.h;
+      const h=Math.abs(Math.sin(angle))*node.w+Math.abs(Math.cos(angle))*node.h;
+      const box={id:node.id,x:point.x-w/2,y:point.y-h/2,right:point.x+w/2,bottom:point.y+h/2};
+      if (![box.x,box.y,box.right,box.bottom].every(Number.isFinite) || occupied.overlaps(box,padding(gap)).length) return false;
+      occupied.add(box);nodes.set(node.id,node);
+    }
+    for (const edge of graph.edges) {
+      const path=plan.paths.get(edge.id);
+      if (!path || !nodes.has(edge.from) || !nodes.has(edge.to) ||
+          !path.points.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y))) return false;
+      for (const [id,stamp] of [[edge.from,path.from],[edge.to,path.to]]) {
+        if (!Array.isArray(stamp) || geometry(nodes.get(id)).some((value,index)=>Math.abs(value-stamp[index])>1e-6)) return false;
+      }
+      const hull={...shapeBounds(path.points,edge.id),points:path.points};
+      if (routed.overlaps(hull,padding(.5)).some(other=>hullsMeet(hull.points,other.points)) ||
+          occupied.overlaps(hull,padding(.5)).some(box=>box.id!==edge.from&&box.id!==edge.to&&hullsMeet(hull.points,
+            [{x:box.x,y:box.y},{x:box.right,y:box.y},{x:box.right,y:box.bottom},{x:box.x,y:box.bottom}]))) return false;
+      routed.add(hull);
+    }
+    return true;
+  }
+
+  window.LGFRootedLayout = { plan, validate, rootOrphans, directedEdges };
 })();

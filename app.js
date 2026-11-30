@@ -1353,6 +1353,10 @@
 
   function planLayout(graph, scope, arrange = true, keepSpacing = false) {
     const plan = !scope && arrange && rootedLayout.plan(graph, { keepSpacing });
+    const managedTree = !scope && arrange && graph.edges.length &&
+      graph.nodes.every(node => !(node.locked ?? node.source?.locked)) &&
+      graph.edges.every(edge => edge.kind === 'tree' && edge.from && edge.to && editableEdge(edge));
+    if (managedTree && !rootedLayout.validate(graph, plan)) return { blocked: true };
     return plan || { deltas: layout.formatNodes(graph, scope, arrange), paths: new Map(), sizes: new Map() };
   }
 
@@ -1368,7 +1372,9 @@
   function applyLayout(settings) {
     const scope = boxedNodes.size ? boxedNodes : null;
     const requested = settings ? { ...graph, settings: { ...graph.settings, ...settings } } : graph;
-    const { deltas, paths, sizes, spacing } = planLayout(requested, scope, true, Boolean(settings));
+    const result = planLayout(requested, scope, true, Boolean(settings));
+    if (result.blocked) { status('Layout could not be made clear of overlaps; no changes applied'); return; }
+    const { deltas, paths, sizes, spacing } = result;
     const newPaths = graph.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
     const rebuild = graph.edges.filter(edge => edge.source?.type === 'arrow' && edge.from && edge.to &&
       (!scope || scope.has(edge.from) && scope.has(edge.to)) && editableEdge(edge) && hasEdgeRoute(edge));
@@ -1417,7 +1423,9 @@
     const withinScope = edge => (edge.from || edge.to) && (!scope ||
       (!edge.from || scope.has(edge.from)) && (!edge.to || scope.has(edge.to)));
     const arrange = projected.edges.some(edge => edge.kind === 'tree' && edge.from && edge.to && withinScope(edge));
-    const { deltas, paths, sizes, spacing } = planLayout(projected, scope, arrange);
+    const result = planLayout(projected, scope, arrange);
+    if (result.blocked) { status('Layout could not be made clear of overlaps; no changes applied'); return; }
+    const { deltas, paths, sizes, spacing } = result;
     const newPaths = projected.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
     const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && editableEdge(edge) && hasEdgeRoute(edge)).map(edge => edge.id));
     if (!repaired.size && !redundant.size && !deltas.size && !sizes.size && !spacing && !rebuild.size && !inferred.size && !attached.length &&
