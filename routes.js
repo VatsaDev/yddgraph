@@ -128,6 +128,17 @@
       mix(corner, after, outgoing ? radius / outgoing : 0)];
   }
 
+  function cornerAmount(rounding, index) {
+    if (typeof rounding === "object") return rounding.index === index ? rounding.amount : 0;
+    return rounding;
+  }
+
+  function splitCurve([start, first, last, end]) {
+    const a = mix(start, first, .5), b = mix(first, last, .5), c = mix(last, end, .5);
+    const left = mix(a, b, .5), right = mix(b, c, .5);
+    return [start, a, left, mix(left, right, .5), right, c, end];
+  }
+
   function routeHits(tree, edge, points, curve, visit, rounded = true) {
     const query = (piece) => {
       const area = bounds(piece);
@@ -138,12 +149,23 @@
       const y = polynomial(piece.map((point) => point.y));
       return search(tree, area, (entry) => curveCrosses(x, y, entry.bounds) && visit(entry));
     };
-    if (curve && points.length === 4) return query(points);
+    if (curve) {
+      for (let i = 0; i + 3 < points.length; i += 3) {
+        if (query(points.slice(i, i + 4))) return true;
+      }
+      return false;
+    }
     let head = points[0];
-    const corner = typeof rounded === "number" ? rounded : rounded && edge.style?.roundness && !edge.source?.elbowed ? .14 : 0;
+    const corner = rounded === true ? (edge.style?.roundness && !edge.source?.elbowed ? .14 : 0) : rounded;
     if (corner) {
       for (let i = 1; i < points.length - 1; i++) {
-        const smooth = roundedCorner(points[i - 1], points[i], points[i + 1], corner);
+        const amount = cornerAmount(corner, i);
+        if (!amount) {
+          if (query([head, points[i]])) return true;
+          head = points[i];
+          continue;
+        }
+        const smooth = roundedCorner(points[i - 1], points[i], points[i + 1], amount);
         if (query([head, smooth[0]]) || query(smooth)) return true;
         head = smooth[2];
       }
@@ -387,13 +409,15 @@
       } };
     }
 
-    function route(edge, points, curve) {
-      if (!(points?.length >= 2) || !routeHits(tree, edge, points, curve, () => true)) return null;
+    function route(edge, points, curve, bendMode) {
+      const rounding = bendMode === "straight" ? 0 : true;
+      if (!(points?.length >= 2) || !routeHits(tree, edge, points, curve, () => true, rounding)) return null;
       const assigned = ports.get(edge.id);
       const sourceOptions = terminalOptions(points[0], points[1], byId.get(edge.from), assigned?.start);
       const targetOptions = terminalOptions(points.at(-1), points.at(-2), byId.get(edge.to), assigned?.end);
       const laneGap = GAP + Math.max(assigned?.start?.laneOffset || 0, assigned?.end?.laneOffset || 0);
-      const fallback = () => ({ points, curve, clips: avoidanceClips(edge, points, curve) });
+      const fallback = () => ({ points, curve, rounded: bendMode === "straight" ? 0 : undefined,
+        clips: avoidanceClips(edge, points, curve, rounding) });
 
       function result(start, end, path) {
         // Grid routes find safe corridors. Skip intermediate corners where a diagonal is clear.
@@ -405,8 +429,9 @@
           i = next;
         }
         const points = simplify([start.point, ...tightened, end.point]);
-        const rounded = points.length > 2 && [.46, .24, .12, .05]
-          .find((corner) => !routeHits(tree, edge, points, false, () => true, corner));
+        const rounded = bendMode !== "straight" && points.length > 2 && [.46, .24, .12, .05]
+          .map(amount => bendMode === "single" ? { amount, index: Math.floor(points.length / 2) } : amount)
+          .find(corner => !routeHits(tree, edge, points, false, () => true, corner));
         return { points, curve: false, rounded: rounded || 0 };
       }
 
@@ -445,7 +470,9 @@
           const last = mix(start.lead, end.lead, .72);
           const points = [a, { x: first.x + x * bend, y: first.y + y * bend },
             { x: last.x + x * bend, y: last.y + y * bend }, b];
-          if (!routeHits(tree, edge, points, true, () => true)) return { points, curve: true };
+          if (!routeHits(tree, edge, points, true, () => true)) {
+            return { points: bendMode === "compound" ? splitCurve(points) : points, curve: true };
+          }
         }
         return null;
       }
@@ -473,6 +500,16 @@
         const local = depth < 2 ? collect(bounds([a, b], Math.max(110, Math.min(1100, distance(a, b) * (.23 + depth * .36))))) : entries;
         const path = gridRoute(a, b, local, blocked, depth === 2 ? EPS * 8 : laneGap, depth === 2 ? 40000 : 6500);
         return path?.length > 1 ? result(start, end, path) : null;
+      }
+
+      if (bendMode === "straight") {
+        for (const start of sourceOptions.expand()) {
+          for (const end of targetOptions.expand()) {
+            if (!same(start.point, end.point) && !blocked(start.point, end.point)) {
+              return { points: [start.point, end.point], curve: false, rounded: 0 };
+            }
+          }
+        }
       }
 
       if (sourceOptions.primary && targetOptions.primary) {
@@ -517,5 +554,5 @@
     return { ports: (edge) => ports.get(edge.id) || {}, route, avoidanceClips };
   }
 
-  window.LGFRoutes = { create, roundedCorner };
+  window.LGFRoutes = { create, roundedCorner, cornerAmount };
 }());

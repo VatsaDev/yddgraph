@@ -7,6 +7,8 @@
   const MIN = .0001;
   const MAX = 5;
   const DOUBLE_TAP_DELAY = 450;
+  const STRAIGHT_ARROW_LIMIT = 160;
+  const SINGLE_CURVE_LIMIT = 600;
   const ZERO = { x: 0, y: 0 };
   const palette = {
     purple: "#aa9af5", violet: "#aa9af5", blue: "#76adf2", teal: "#6acbb6",
@@ -99,6 +101,18 @@
     return mix(mix(sa, ab, t), mix(ab, be, t), t);
   }
 
+  function curvePoint(points, t) {
+    const count = (points.length - 1) / 3;
+    const progress = t * count;
+    const part = Math.min(count - 1, Math.floor(progress));
+    return cubicPoint(points.slice(part * 3, part * 3 + 4), progress - part);
+  }
+
+  function compoundCurve([start, first, last, end]) {
+    return [start, mix(start, first, .62), mix(start, end, .34),
+      mix(start, end, .5), mix(start, end, .66), mix(end, last, .62), end];
+  }
+
   function buildRoute(edge, byId, routing) {
     const from = byId.get(edge.from);
     const to = byId.get(edge.to);
@@ -113,6 +127,7 @@
     const end = to ? (ports.fanEnd || !edge.anchors?.to ? ports.end : null) || endpoint(to, edge.anchors?.to, fromCenter) : last || toCenter;
     let points;
     let curve = false;
+    let bendMode = null;
     if (imported) {
       points = [edge.anchors?.from || ports.fanStart ? start : first,
         ...edge.points.slice(1, -1), edge.anchors?.to || ports.fanEnd ? end : last];
@@ -121,7 +136,8 @@
     } else {
       const dx = end.x - start.x;
       const dy = end.y - start.y;
-      const shift = clamp(Math.hypot(dx, dy) * .48, 10, 210);
+      const length = Math.hypot(dx, dy);
+      const shift = clamp(length * .48, 10, 210);
       if (from && from === to) {
         const loop = Math.max(48, from.h / 2);
         points = [
@@ -130,9 +146,11 @@
           { x: from.x + from.w + loop, y: from.y + from.h + loop },
           { x: from.x + from.w, y: from.y + from.h * .65 },
         ];
+      } else if (length < STRAIGHT_ARROW_LIMIT) {
+        bendMode = "straight";
+        points = [start, end];
       } else if (start.lead && end.lead) {
-        const length = Math.hypot(dx, dy) || 1;
-        const bow = Math.min(26, length * .065) * (dx * dy < 0 ? -1 : 1);
+        const bow = Math.min(length < SINGLE_CURVE_LIMIT ? 26 : 100, length * .065) * (dx * dy < 0 ? -1 : 1);
         function handle(point, other) {
           const control = mix(point, other, .31);
           control.x -= dy / length * bow;
@@ -156,15 +174,19 @@
         };
         points = [start, control(start, end), control(end, start), end];
       }
-      curve = true;
+      curve = bendMode !== "straight";
+      if (curve && (!from || from !== to)) {
+        bendMode = length < SINGLE_CURVE_LIMIT ? "single" : "compound";
+        if (bendMode === "compound") points = compoundCurve(points);
+      }
     }
-    const detour = routing?.route(edge, points, curve);
-    const path = detour || { points, curve };
+    const detour = routing?.route(edge, points, curve, bendMode);
+    const path = detour || { points, curve, rounded: bendMode === "straight" ? 0 : undefined };
     return { edge, from, to, ...path, rerouted: Boolean(detour && detour.points !== points), bounds: pointBounds(path.points) };
   }
 
   function routeMiddle(points, curve) {
-    if (curve) return cubicPoint(points, .5);
+    if (curve) return curvePoint(points, .5);
     let length = 0;
     const segments = [];
     for (let i = 1; i < points.length; i++) {
@@ -620,8 +642,8 @@
         if (route) {
           const preview = buildRoute(edge, this.byId);
           if (!preview) continue;
-          const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve, true, node.id);
-          Object.assign(route, { ...preview, clips, rounded: undefined });
+          const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve, preview.rounded, node.id);
+          Object.assign(route, { ...preview, clips });
         }
       }
       this.draw();
@@ -752,7 +774,8 @@
         const route = this.edgeStack[i];
         if (!intersects(route.bounds, area)) continue;
         if (route.clips?.some((box) => point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom)) continue;
-        const points = route.curve ? Array.from({ length: 17 }, (_, index) => cubicPoint(route.points, index / 16)) : route.points;
+        const samples = (route.points.length - 1) / 3 * 16;
+        const points = route.curve ? Array.from({ length: samples + 1 }, (_, index) => curvePoint(route.points, index / samples)) : route.points;
         for (let j = 1; j < points.length; j++) {
           const offset = distanceToLine(point, points[j - 1], points[j]);
           if (offset >= distance) continue;
@@ -781,10 +804,11 @@
       if (!route) return [];
       const { points, edge } = route;
       if (route.rerouted) {
-        const index = Math.max(1, Math.floor(points.length / 2));
-        return [{ point: points[0], index: 0, routePoints: points },
-          { point: points.length > 2 ? points[index] : routeMiddle(points, false), index, routePoints: points },
-          { point: points.at(-1), index: points.length - 1, routePoints: points }];
+        const routePoints = route.curve ? [points[0], routeMiddle(points, true), points.at(-1)] : points;
+        const index = Math.max(1, Math.floor(routePoints.length / 2));
+        return [{ point: routePoints[0], index: 0, routePoints },
+          { point: routePoints.length > 2 ? routePoints[index] : routeMiddle(routePoints, false), index, routePoints },
+          { point: routePoints.at(-1), index: routePoints.length - 1, routePoints }];
       }
       if (edge.points?.length > 2 || edge.waypoints?.length) return points.map((point, index) => ({ point, index }));
       return [
@@ -1055,8 +1079,8 @@
       const route = this.routeById.get(edge.id);
       const preview = route && buildRoute(edge, this.byId);
       if (preview) {
-        const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve);
-        Object.assign(route, { ...preview, clips, rounded: undefined });
+        const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve, preview.rounded);
+        Object.assign(route, { ...preview, clips });
       } else {
         this.geometryDirty = true;
       }
@@ -1463,10 +1487,18 @@
       const path = new Path2D();
       path.moveTo(points[0].x, points[0].y);
       if (curve) {
-        path.bezierCurveTo(points[1].x, points[1].y, points[2].x, points[2].y, points[3].x, points[3].y);
+        for (let i = 1; i + 2 < points.length; i += 3) {
+          const [first, last, end] = points.slice(i, i + 3);
+          path.bezierCurveTo(first.x, first.y, last.x, last.y, end.x, end.y);
+        }
       } else if (corner && points.length > 2) {
         for (let i = 1; i < points.length - 1; i++) {
-          const [before, turn, after] = window.LGFRoutes.roundedCorner(points[i - 1], points[i], points[i + 1], corner);
+          const amount = window.LGFRoutes.cornerAmount(corner, i);
+          if (!amount) {
+            path.lineTo(points[i].x, points[i].y);
+            continue;
+          }
+          const [before, turn, after] = window.LGFRoutes.roundedCorner(points[i - 1], points[i], points[i + 1], amount);
           path.lineTo(before.x, before.y);
           path.quadraticCurveTo(turn.x, turn.y, after.x, after.y);
         }
