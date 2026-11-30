@@ -260,10 +260,7 @@
         const sum=weights.reduce((a,b)=>a+b,0);
         for(const [index,child] of children.entries()){
           const width=weights[index]*fan/sum;
-          const sectorDirection=cursor+width*(.44+.12*random(child,113));
-          // Keep the local orbit, while gently drawing deeper child fans along
-          // the inherited root-outward bearing instead of letting them spread sideways.
-          const direction=rank===0?sectorDirection:bearing+(sectorDirection-bearing)*.90;
+          const direction=cursor+width*(.44+.12*random(child,113));
           meta.set(child,{angle:direction,width,lo:cursor,index});
           rotation.set(child,direction);
           depth.set(child,rank+1);
@@ -295,8 +292,7 @@
           const closeness=layer===0? pitch*2.35 : pitch*(.64+1.26/(layer+1));
           const tier=items.length>=5 && size.get(id)===1 ? index%3*gap*.39 : 0;
           const compressedLeaf = dense && size.get(id) === 1;
-          const outwardBias=1+Math.min(.10,layer*.025);
-          const preferred=closeness*(compressedLeaf ? .68 : 1)*(.83+.34*random(id,319))*outwardBias+tier+Math.sqrt(size.get(id))*pitch*.22;
+          const preferred=closeness*(compressedLeaf ? .68 : 1)*(.83+.34*random(id,319))+tier+Math.sqrt(size.get(id))*pitch*.22;
           let choice;
           const childBoxes=[...child.boxes.values()], childLines=[...child.lines.values()];
           function attempt(theta,length) {
