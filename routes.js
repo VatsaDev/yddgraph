@@ -464,7 +464,7 @@
         const length = Math.hypot(dx, dy);
         if (length < EPS) return null;
         const x = -dy / length, y = dx / length;
-        for (const offset of [14, -14, 30, -30, 58, -58, 100, -100, 164, -164, 252, -252]) {
+        for (const offset of [5, -5, 14, -14, 30, -30, 58, -58, 100, -100, 164, -164, 252, -252]) {
           const bend = Math.min(Math.abs(offset), length * .32) * Math.sign(offset);
           const first = mix(start.lead, end.lead, .28);
           const last = mix(start.lead, end.lead, .72);

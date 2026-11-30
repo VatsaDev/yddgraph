@@ -1255,7 +1255,7 @@
   }
 
   function addConnection(from, to) {
-    if (!tree.nodes.has(from) || !tree.nodes.has(to)) return;
+    if (from === to || !tree.nodes.has(from) || !tree.nodes.has(to)) return;
     const kind = canParent(from, to) ? 'tree' : 'link';
     const edge = { id: uid(), from, to, label: '', kind, color: tree.nodes.get(to).color || palette[0] };
     change(() => {
@@ -1315,33 +1315,42 @@
 
   function autoFix() {
     const scope = boxedNodes.size ? boxedNodes : null;
-    const fixes = attachments.plan(graph, scope, { includeBound: false });
+    const originals = format.planOriginalAttachments(graph, scope);
     const repaired = new Map();
-    for (const fix of fixes) {
-      if (!repaired.has(fix.edge.id)) repaired.set(fix.edge.id, structuredClone(fix.edge));
-      attachments.apply([{ ...fix, edge: repaired.get(fix.edge.id) }]);
+    function applyProjected(fixes) {
+      for (const fix of fixes) {
+        if (!repaired.has(fix.edge.id)) repaired.set(fix.edge.id, structuredClone(fix.edge));
+        attachments.apply([{ ...fix, edge: repaired.get(fix.edge.id) }]);
+      }
     }
-    const projected = { ...graph, edges: graph.edges.map(edge => repaired.get(edge.id) || edge) };
-    const inferred = layout.inferRootEdges(projected, scope);
+    applyProjected(originals);
+    const live = attachments.plan({ ...graph, edges: graph.edges.filter(edge => !repaired.has(edge.id) &&
+      (!edge.from || edge.from !== edge.to)) }, scope, { includeBound: false });
+    applyProjected(live);
+    const fixed = graph.edges.map(edge => repaired.get(edge.id) || edge);
+    const redundant = attachments.redundantEdges(fixed, scope);
+    const projected = { ...graph, edges: fixed.filter(edge => !redundant.has(edge.id)) };
+    const inferred = layout.inferRootEdges(projected, scope, repaired);
     if (inferred.size) projected.edges = projected.edges.map(edge => inferred.has(edge.id) ? { ...edge, kind: 'tree' } : edge);
     const withinScope = edge => (edge.from || edge.to) && (!scope ||
       (!edge.from || scope.has(edge.from)) && (!edge.to || scope.has(edge.to)));
     const arrange = projected.edges.some(edge => edge.kind === 'tree' && edge.from && edge.to && withinScope(edge));
     const deltas = layout.formatNodes(projected, scope, arrange);
     const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && editableEdge(edge) && hasEdgeRoute(edge)).map(edge => edge.id));
-    if (!fixes.length && !deltas.size && !rebuild.size && !inferred.size) {
+    if (!repaired.size && !redundant.size && !deltas.size && !rebuild.size && !inferred.size) {
       status(scope ? 'No fixes needed in the selection' : 'No graph fixes needed');
       return;
     }
     change(() => {
-      attachments.apply(fixes);
+      graph.edges = projected.edges;
+      if (selection.kind === 'edge' && redundant.has(selection.id)) selection = { kind: 'node', id: null };
       for (const edge of graph.edges) {
-        if (inferred.has(edge.id)) edge.kind = 'tree';
         if (rebuild.has(edge.id)) resetEdgeRoute(edge);
       }
       canvas.moveNodes(deltas, { carryLooseEnds: true });
     }, `Auto fix ${scope ? 'selection' : 'graph'} · ${deltas.size.toLocaleString()} boxes moved · ${rebuild.size.toLocaleString()} routes rebuilt` +
-      (fixes.length ? ` · ${fixes.length.toLocaleString()} arrow ends repaired` : ''));
+      (repaired.size ? ` · ${repaired.size.toLocaleString()} arrows reattached` : '') +
+      (redundant.size ? ` · ${redundant.size.toLocaleString()} loops or duplicates removed` : ''));
     if (!scope && deltas.size) {
       const hidden = wantedHidden();
       canvas.fit(graph.nodes.filter(node => !hidden.has(node.id)));

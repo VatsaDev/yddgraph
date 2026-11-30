@@ -179,7 +179,7 @@
 
   function plan(graph, selectedIds = null, { includeBound = true } = {}) {
     const nodes = new Map(graph.nodes.map(node => [node.id, node]));
-    const edges = includeBound ? graph.edges : graph.edges.filter(edge => !nodes.has(edge.from) || !nodes.has(edge.to));
+    const edges = includeBound ? graph.edges : graph.edges.filter(edge => edge.from === edge.to || !nodes.has(edge.from) || !nodes.has(edge.to));
     if (!edges.length) return [];
     const selected = selectedIds == null ? null : new Set(typeof selectedIds === 'string' ? [selectedIds] : selectedIds);
     if (selected && !selected.size) return [];
@@ -197,9 +197,31 @@
       if (edge.source?.type === 'line' && !edge.style?.startArrowhead && !edge.style?.endArrowhead &&
           !nodes.has(edge.from) && !nodes.has(edge.to)) continue;
       const matches = [];
+      const loop = edge.from != null && edge.from === edge.to;
       for (const side of sides) {
         const bound = nodes.get(edge[side]);
         const boundShape = bound && shapes.get(bound.id);
+        if (loop && boundShape) {
+          if (selected && !selected.has(bound.id)) continue;
+          // Some Excalidraw arrows carry the same binding at both ends even though a tip sits on another box.
+          const route = approach({ ...edge, anchors: undefined }, side, bound, null);
+          if (!route) continue;
+          const nearest = shape => {
+            const local = localVector(shape, { x: route.tip.x - shape.cx, y: route.tip.y - shape.cy });
+            const boundary = nearestBoundary(shape, local);
+            return { shape, point: worldPoint(shape, boundary), distance: Math.hypot(local.x - boundary.x, local.y - boundary.y) };
+          };
+          const own = nearest(boundShape);
+          const candidates = nearby(route.tip).filter(shape => shape !== boundShape &&
+            (!selected || selected.has(shape.node.id))).map(nearest).sort((a, b) => a.distance - b.distance);
+          const [first, second] = candidates;
+          if (!first || first.distance > 28 || own.distance - first.distance < 18 ||
+              (second && second.distance - first.distance < 10)) continue;
+          const { node } = first.shape;
+          matches.push({ edge, side, nodeId: node.id, point: first.point,
+            anchor: { x: first.point.x - node.x, y: first.point.y - node.y }, gain: own.distance - first.distance });
+          continue;
+        }
         if (bound && (!includeBound || !boundShape || (selected && !selected.has(bound.id)))) continue;
         const other = nodes.get(edge[otherSide(side)]);
         const route = approach(edge, side, other, bound);
@@ -209,10 +231,38 @@
         if (bound && Math.hypot(point.x - route.tip.x, point.y - route.tip.y) < 2) continue;
         matches.push({ edge, side, nodeId: node.id, anchor: { x: point.x - node.x, y: point.y - node.y }, point });
       }
+      if (loop) {
+        matches.sort((a, b) => b.gain - a.gain);
+        if (matches.length === 1 || (matches.length === 2 && matches[0].gain - matches[1].gain >= 10)) changes.push(matches[0]);
+        continue;
+      }
       if (matches.length === 2 && matches[0].nodeId === matches[1].nodeId && !nodes.has(edge.from) && !nodes.has(edge.to)) continue;
       for (const match of matches) if (!selected || selected.has(match.nodeId)) changes.push(match);
     }
     return changes;
+  }
+
+  function redundantEdges(edges, selected) {
+    const redundant = new Set();
+    const seen = new Map();
+    for (const edge of edges) {
+      const { from, to, source, style = {} } = edge;
+      if (!from || !to || (edge.locked ?? source?.locked) || (selected && (!selected.has(from) || !selected.has(to)))) continue;
+      if (from === to) {
+        redundant.add(edge.id);
+        continue;
+      }
+      if (source?.type !== 'arrow' || edge.label) continue;
+      const key = JSON.stringify([from, to, style.startArrowhead, style.endArrowhead, style.strokeColor,
+        style.strokeWidth, style.strokeStyle, style.opacity]);
+      const earlier = seen.get(key);
+      if (earlier && (earlier.kind === 'tree' || edge.kind !== 'tree')) redundant.add(edge.id);
+      else {
+        if (earlier) redundant.add(earlier.id);
+        seen.set(key, edge);
+      }
+    }
+    return redundant;
   }
 
   function apply(changes) {
@@ -226,5 +276,5 @@
     return changes.length;
   }
 
-  root.LGFAttachments = Object.freeze({ plan, apply });
+  root.LGFAttachments = Object.freeze({ plan, apply, redundantEdges });
 })(typeof window === 'undefined' ? globalThis : window);

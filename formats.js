@@ -291,6 +291,29 @@
     }
   }
 
+  function planOriginalAttachments(graph, selected) {
+    const arrows = graph.edges.filter(edge => edge.source?.type === 'arrow' &&
+      (edge.from === edge.to || !edge.from || !edge.to));
+    if (!arrows.length) return [];
+    const originalNodes = graph.nodes.filter(node => Number.isFinite(node.source?.x) && Number.isFinite(node.source?.y))
+      .map(node => ({ ...node, x: node.source.x, y: node.source.y,
+        w: Math.max(1, number(node.source.width, node.w)), h: Math.max(1, number(node.source.height, node.h)),
+        style: { angle: node.source.angle } }));
+    const edges = arrows.map(edge => ({ ...edge, points: absolutePath(edge.source), anchors: undefined }));
+    const byId = new Map(arrows.map(edge => [edge.id, edge]));
+    const currentNodes = new Map(graph.nodes.map(node => [node.id, node]));
+    const scope = selected ? new Set(selected) : null;
+    return root.LGFAttachments.plan({ nodes: originalNodes, edges }, selected, { includeBound: false })
+      .filter(fix => {
+        const other = fix.edge[fix.side === 'from' ? 'to' : 'from'];
+        return !scope || !other || scope.has(other);
+      })
+      .map(fix => {
+        const node = currentNodes.get(fix.nodeId);
+        return { ...fix, edge: byId.get(fix.edge.id), point: { x: node.x + fix.anchor.x, y: node.y + fix.anchor.y } };
+      });
+  }
+
   async function importScene(scene, filename, markdown, attachments) {
     const elements = scene.elements.filter((element) => element && !element.isDeleted && element.type !== 'selection');
     const byId = new Map(elements.map((element) => [element.id, element]));
@@ -381,11 +404,12 @@
       root.LGFAttachments.apply(root.LGFAttachments.plan({ nodes, edges: arrows }, null, { includeBound: false }));
     }
     chooseTreeEdges(edges, (edge) => edge.source.type === 'arrow');
+    const redundant = root.LGFAttachments?.redundantEdges(edges) || new Set();
     const sourceState = object(scene.appState);
     return normalizeGraph({
       title: string(scene.name) || filenameTitle(filename),
       nodes,
-      edges,
+      edges: edges.filter(edge => !redundant.has(edge.id)),
       assets: await hydrateAssets(Object.fromEntries(assets), attachments),
       settings: { background: string(sourceState.viewBackgroundColor) || '#ffffff' },
       extras: { source: 'excalidraw', appState: sourceState, sourceVersion: scene.version },
@@ -752,5 +776,5 @@
     throw new Error('Choose an LGF, Excalidraw, Obsidian Markdown, or DOT file.');
   }
 
-  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, readOutline });
+  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, readOutline, planOriginalAttachments });
 }(typeof window === 'undefined' ? globalThis : window));

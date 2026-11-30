@@ -42,7 +42,7 @@
     return { nodes, children, parent, roots, order, depth };
   }
 
-  function inferRootEdges(graph, selected) {
+  function inferRootEdges(graph, selected, reattached = new Map()) {
     const { nodes, parent, children } = hierarchy(graph);
     const outgoing = new Map();
     for (const edge of graph.edges) {
@@ -53,14 +53,22 @@
       outgoing.get(edge.from).push(edge);
     }
     const inferred = new Set();
+    function attach(edge) {
+      if (parent.has(edge.to)) return false;
+      for (let id = edge.from; id != null; id = parent.get(id)) if (id === edge.to) return false;
+      inferred.add(edge.id);
+      parent.set(edge.to, edge.from);
+      return true;
+    }
+    for (const edges of outgoing.values()) {
+      for (const edge of edges) if (reattached.has(edge.id)) attach(edge);
+    }
     const queue = graph.nodes.filter(node => node.kind === 'root' && !parent.has(node.id) &&
       !children.has(node.id) && (!selected || selected.has(node.id))).map(node => node.id);
     for (let index = 0; index < queue.length; index++) {
       for (const edge of outgoing.get(queue[index]) || []) {
         if (parent.has(edge.to) || children.has(edge.to) || nodes.get(edge.to).kind === 'root') continue;
-        inferred.add(edge.id);
-        parent.set(edge.to, edge.from);
-        queue.push(edge.to);
+        if (attach(edge)) queue.push(edge.to);
       }
     }
     return inferred;
@@ -194,6 +202,11 @@
     return true;
   }
 
+  function segmentsCross(a, b, c, d) {
+    const side = (from, to, point) => (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x);
+    return side(a, b, c) * side(a, b, d) < -1e-8 && side(c, d, a) * side(c, d, b) < -1e-8;
+  }
+
   function growBranch(tree, root, bearing, subtreeSizes, gap, levelGap) {
     const boxes = new Map();
     const placed = spatialIndex();
@@ -202,7 +215,7 @@
     const corridorWidth = Math.min(14, gap / 3);
     const pointBox = (node, point) => ({ id: node.id, x: point.x - node.w / 2, y: point.y - node.h / 2,
       right: point.x + node.w / 2, bottom: point.y + node.h / 2 });
-    const reach = (node, dx, dy) => (node.w * Math.abs(dx) + node.h * Math.abs(dy)) / 2;
+    const reach = (node, dx, dy) => Math.min(node.w / (2 * Math.abs(dx)), node.h / (2 * Math.abs(dy)));
 
     function place(id, center, from) {
       const rect = pointBox(tree.nodes.get(id), center);
@@ -223,33 +236,40 @@
       const depth = tree.depth.get(id);
       const parent = tree.nodes.get(id);
       const heading = outward + (variation(id, 2957) - .5) * .75;
-      const fan = Math.min(4.35, 1.95 + .53 * children.length);
+      const fan = Math.min(4.55, 2.1 + .46 * children.length);
       const weights = children.map(child => (1 + .34 * Math.sqrt(subtreeSizes.get(child))) *
         (.84 + .32 * variation(child, 6047)));
       const total = weights.reduce((sum, weight) => sum + weight, 0);
-      const density = children.reduce((sum, child) => {
-        const { w, h } = tree.nodes.get(child);
-        return sum + Math.hypot(w * .65 + gap, h + gap);
-      }, 0) / fan;
       let angle = heading - fan / 2;
-      for (const [i, child] of children.entries()) {
-        const node = tree.nodes.get(child);
-        const width = fan * weights[i] / total;
+      const slots = children.map((child, index) => {
+        const width = fan * weights[index] / total;
         const preferred = angle + width * (.30 + .40 * variation(child, 9133));
         angle += width;
-        const familySpace = levelGap * (1 + 2.9 / ((depth + 1) ** 1.45));
-        const room = Math.sqrt(subtreeSizes.get(child)) * gap * .56;
-        const radius = Math.max(familySpace, density * .72) * (.82 + .36 * variation(child, 97)) + room;
+        return { child, width, preferred, index };
+      }).sort((a, b) => subtreeSizes.get(b.child) - subtreeSizes.get(a.child));
+      for (const { child, width, preferred, index: slot } of slots) {
+        const node = tree.nodes.get(child);
+        const size = subtreeSizes.get(child);
+        const smallLeaf = size === 1 && node.w < 315 && node.h < 90;
+        // Interleave near and far leaves. Leave more room for hubs with descendants.
+        const layer = smallLeaf && children.length >= 5 && slot % 3 === 1 ? gap * 1.15 : 0;
+        const familySpace = smallLeaf ? Math.max(gap, levelGap * .54) : levelGap * (.78 + 1.12 / (depth + 1));
+        const room = size === 1 ? 0 : Math.sqrt(size) * gap * .55;
+        const radius = familySpace * (.86 + .28 * variation(child, 97)) + room + layer;
         const direction = variation(child, 877) < .5 ? -1 : 1;
-        let destination;
+        let destination, crossingFallback;
 
         for (let step = 0; step < 22 && !destination; step++) {
-          const turnRange = Math.min(1.42, width * .36 + step * .105);
+          if (step >= 5 && crossingFallback) {
+            destination = crossingFallback;
+            break;
+          }
+          const turnRange = Math.min(1.52, Math.max(.24, width * .36) + step * .125);
           for (const turn of [0, .32, -.32, .65, -.65, 1, -1]) {
             const heading = preferred + turnRange * turn * direction;
             const dx = Math.cos(heading), dy = Math.sin(heading);
             const length = radius + reach(parent, dx, dy) + reach(node, dx, dy) +
-              step * (Math.max(gap * .64, levelGap * .29) + step * 2);
+              step * (Math.max(gap * .53, levelGap * .20) + step * 1.5);
             const next = { x: center.x + dx * length, y: center.y + dy * length };
             // Give the incoming line a corridor into this little system.
             if (step < 18 && next.x * Math.cos(bearing) + next.y * Math.sin(bearing) < -Math.min(radius * .55, levelGap * 1.6)) continue;
@@ -259,11 +279,16 @@
             const path = segmentBox(center, next, corridorWidth, child);
             if (placed.overlaps(path, clearance).some(other => other.id !== id &&
                 segmentCrosses(center, next, other, corridorWidth))) continue;
+            if (corridors.overlaps(path, clearance).some(line => segmentsCross(center, next, line.from, line.to))) {
+              crossingFallback ??= next;
+              continue;
+            }
             destination = next;
             break;
           }
         }
 
+        destination ??= crossingFallback;
         if (!destination) {
           const dx = Math.cos(preferred), dy = Math.sin(preferred);
           const length = radius + reach(parent, dx, dy) + reach(node, dx, dy);
@@ -306,7 +331,7 @@
     }).sort((a, b) => subtreeAreas.get(b.child) - subtreeAreas.get(a.child));
     const offsets = [0, -.12, .12, -.24, .24, -.36, .36];
     const origin = { x: 0, y: 0 };
-    const step = Math.max(gap * 2, levelGap);
+    const step = Math.max(gap, levelGap * .55);
     for (const { child, width, angle } of sectors) {
       const dx = Math.cos(angle), dy = Math.sin(angle);
       const branch = growBranch(tree, child, angle, subtreeSizes, gap, levelGap);
@@ -315,13 +340,15 @@
       const half = Math.min(1.45, width * .59 + .075);
       // Reserve room for the whole branch near the root. Descendants keep their local spacing.
       const acrossRatio = Math.tan(half);
-      let radius = levelGap * (3.35 + .42 * variation(child, 6229)) + Math.abs(dx) * w / 2 + Math.abs(dy) * h / 2;
+      const single = footprint.length === 1;
+      let radius = levelGap * ((single ? .85 : 2.1) + .32 * variation(child, 6229)) +
+        Math.abs(dx) * w / 2 + Math.abs(dy) * h / 2;
       for (const box of footprint) {
         const x = (box.x + box.right) / 2, y = (box.y + box.bottom) / 2;
         const bw = (box.right - box.x) / 2 + gap / 2, bh = (box.bottom - box.y) / 2 + gap / 2;
         const front = x * dx + y * dy - Math.abs(dx) * bw - Math.abs(dy) * bh;
         const across = Math.abs(y * dx - x * dy) + Math.abs(dy) * bw + Math.abs(dx) * bh;
-        radius = Math.max(radius, across / acrossRatio * .48 - front, -front + levelGap * 2);
+        radius = Math.max(radius, across / acrossRatio * .28 - front, -front + levelGap * (single ? .65 : 1.25));
       }
       for (let attempt = 0; ; attempt++) {
         const length = radius + Math.floor(attempt / offsets.length) * step;
@@ -398,7 +425,7 @@
       for (let attempt = 0; ; attempt++) {
         // Pack other components as whole groups around the main tree, using open pockets on several bearings.
         const bearing = initial + (attempt % 16) * 2.3999632297;
-        const scale = .62 + Math.floor(attempt / 16) * .16;
+        const scale = .42 + Math.floor(attempt / 16) * .12;
         const x = origin.x + Math.cos(bearing) * (spread.x + small) * scale;
         const y = origin.y + Math.sin(bearing) * (spread.y + small) * scale;
         if (footprint.some(box => {

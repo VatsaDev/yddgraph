@@ -117,7 +117,7 @@
     const from = byId.get(edge.from);
     const to = byId.get(edge.to);
     const imported = edge.points?.length > 1;
-    if (!imported && !from && !to && !edge.freeFrom && !edge.freeTo) return null;
+    if ((from && from === to) || (!imported && !from && !to && !edge.freeFrom && !edge.freeTo)) return null;
     const first = imported ? edge.points[0] : edge.freeFrom;
     const last = imported ? edge.points.at(-1) : edge.freeTo;
     const fromCenter = from ? center(from) : first || last || ZERO;
@@ -138,15 +138,7 @@
       const dy = end.y - start.y;
       const length = Math.hypot(dx, dy);
       const shift = clamp(length * .48, 10, 210);
-      if (from && from === to) {
-        const loop = Math.max(48, from.h / 2);
-        points = [
-          { x: from.x + from.w, y: from.y + from.h * .35 },
-          { x: from.x + from.w + loop, y: from.y - loop },
-          { x: from.x + from.w + loop, y: from.y + from.h + loop },
-          { x: from.x + from.w, y: from.y + from.h * .65 },
-        ];
-      } else if (length < STRAIGHT_ARROW_LIMIT) {
+      if (length < STRAIGHT_ARROW_LIMIT) {
         bendMode = "straight";
         points = [start, end];
       } else if (start.lead && end.lead) {
@@ -175,7 +167,7 @@
         points = [start, control(start, end), control(end, start), end];
       }
       curve = bendMode !== "straight";
-      if (curve && (!from || from !== to)) {
+      if (curve) {
         bendMode = length < SINGLE_CURVE_LIMIT ? "single" : "compound";
         if (bendMode === "compound") points = compoundCurve(points);
       }
@@ -1041,7 +1033,7 @@
       }
       if (drag.type === "connect" && this.connection) {
         const target = this.hitNode(point);
-        if (!cancelled && target && (target.id !== drag.from || !drag.moved && event.shiftKey)) {
+        if (!cancelled && target && target.id !== drag.from) {
           this.callbacks.onConnect?.({ from: drag.from, to: target.id });
           this.cancelConnection();
         } else if (cancelled || drag.moved || !target && !drag.startNew) {
@@ -1092,6 +1084,7 @@
       if (!node) return;
       const { edge, side } = drag;
       const other = this.byId.get(edge[side === "from" ? "to" : "from"]);
+      if (other?.id === node.id) return;
       edge[side] = node.id;
       if (edge.points?.length) {
         const anchor = port(node, other ? center(other) : point);
@@ -1397,6 +1390,9 @@
         style.verticalAlign === "middle" || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
       const startX = align === "center" ? node.w / 2 : align === "right" ? node.w - inset : inset;
       ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, node.w, node.h);
+      ctx.clip();
       ctx.translate(0, startY);
       ctx.scale(1, textScale);
       lines.forEach((line, index) => ctx.fillText(line, startX, index * lineHeight, available));
@@ -1480,7 +1476,7 @@
       const imported = Boolean(edge.style || edge.source);
       const normalColor = light ? "#a6a6a6" : "#888888";
       const color = selected ? light ? ACCENT : LIGHT_ACCENT : style.strokeColor || edge.color || normalColor;
-      const lineWidth = selected ? 1.7 / zoom : Math.max(.7 / zoom, number(style.strokeWidth, 1));
+      const lineWidth = selected ? 1.7 / zoom : Math.max(.55 / zoom, number(style.strokeWidth, 1));
       const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
       if (!alpha || blank(color)) return;
       const corner = route.rounded ?? (style.roundness && !edge.source?.elbowed ? .14 : 0);
@@ -1507,13 +1503,13 @@
         for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
       }
       const arrowLength = Math.hypot(points.at(-1).x - points[0].x, points.at(-1).y - points[0].y);
-      const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32));
+      const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32), zoom < .18 ? 2.3 / zoom : Infinity);
       const start = style.startArrowhead, end = imported ? style.endArrowhead : "arrow";
       ctx.save();
-      if (zoom >= .22) {
+      if (zoom >= .075) {
         ctx.globalCompositeOperation = "destination-out";
         ctx.strokeStyle = "black";
-        ctx.lineWidth = lineWidth + Math.min(8, 1.7 / zoom);
+        ctx.lineWidth = lineWidth + Math.min(6, 1 / zoom);
         ctx.setLineDash([]);
         ctx.stroke(path);
         arrow(ctx, start, points[0], points[1], size, "black", "black", true);
