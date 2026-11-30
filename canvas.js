@@ -118,6 +118,19 @@
     const to = byId.get(edge.to);
     const imported = edge.points?.length > 1;
     if ((from && from === to) || (!imported && !from && !to && !edge.freeFrom && !edge.freeTo)) return null;
+    const planned = edge.layoutPath;
+    if (Array.isArray(planned?.points) && planned.points.length >= 2 && from && to) {
+      const matches = (node, stamp) => Array.isArray(stamp) &&
+        [node.x, node.y, node.w, node.h, Number(node.style?.angle) || 0]
+          .every((value, index) => Math.abs(value - stamp[index]) < 1e-6);
+      const { points, curve, maxWidth } = planned;
+      if (matches(from, planned.from) && matches(to, planned.to) &&
+          (!curve || (points.length - 1) % 3 === 0) &&
+          points.every(point => Number.isFinite(point?.x) && Number.isFinite(point?.y)) &&
+          !routing?.avoidanceClips(edge, points, curve, 0).length) {
+        return { edge, from, to, points, curve, maxWidth, planned: true, rounded: 0, bounds: pointBounds(points) };
+      }
+    }
     const first = imported ? edge.points[0] : edge.freeFrom;
     const last = imported ? edge.points.at(-1) : edge.freeTo;
     const fromCenter = from ? center(from) : first || last || ZERO;
@@ -1050,6 +1063,7 @@
 
     moveEdgeGrip(drag, point) {
       const { edge, grip, side } = drag;
+      delete edge.layoutPath;
       if (grip.routePoints && !drag.materialized) {
         edge.points = grip.routePoints.map(({ x, y }) => ({ x, y }));
         delete edge.waypoints;
@@ -1375,7 +1389,8 @@
         const value = node.body ? node.label + "\n" + node.body : String(node.label || "");
         const original = String(source?.originalText ?? source?.text ?? "");
         const unchanged = value.replace(/\r\n/g, "\n").trim() === original.replace(/\r\n/g, "\n").trim();
-        const lines = unchanged && source?.text ? String(source.text).split(/\r?\n/) : wrap(ctx, value, available);
+        const narrower = textOnly && Number.isFinite(source?.width) && available < source.width - .01;
+        const lines = unchanged && source?.text && !narrower ? String(source.text).split(/\r?\n/) : wrap(ctx, value, available);
         layout = { label: node.label, body: node.body, width: available, font, source, lines };
         this.textLayouts.set(node, layout);
       }
@@ -1476,7 +1491,8 @@
       const imported = Boolean(edge.style || edge.source);
       const normalColor = light ? "#a6a6a6" : "#888888";
       const color = selected ? light ? ACCENT : LIGHT_ACCENT : style.strokeColor || edge.color || normalColor;
-      const lineWidth = selected ? 1.7 / zoom : Math.max(.55 / zoom, number(style.strokeWidth, 1));
+      const desiredWidth = selected ? 1.7 / zoom : Math.max(.55 / zoom, number(style.strokeWidth, 1));
+      const lineWidth = route.planned && route.maxWidth > 0 ? Math.min(desiredWidth, route.maxWidth) : desiredWidth;
       const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
       if (!alpha || blank(color)) return;
       const corner = route.rounded ?? (style.roundness && !edge.source?.elbowed ? .14 : 0);
@@ -1503,10 +1519,11 @@
         for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
       }
       const arrowLength = Math.hypot(points.at(-1).x - points[0].x, points.at(-1).y - points[0].y);
-      const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32), zoom < .18 ? 2.3 / zoom : Infinity);
+      const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32),
+        zoom < .18 ? 2.3 / zoom : Infinity);
       const start = style.startArrowhead, end = imported ? style.endArrowhead : "arrow";
       ctx.save();
-      if (zoom >= .075) {
+      if (!route.planned && zoom >= .075) {
         ctx.globalCompositeOperation = "destination-out";
         ctx.strokeStyle = "black";
         ctx.lineWidth = lineWidth + Math.min(6, 1 / zoom);

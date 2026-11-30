@@ -700,5 +700,5 @@
     return deltas;
   }
 
-  window.LGFLayout = { hierarchy, inferRootEdges, branchPositions, planInsertion, repairSpacing, formatNodes };
+  window.LGFLayout = { hierarchy, inferRootEdges, branchPositions, planInsertion, repairSpacing, formatNodes, spatialIndex };
 })();
