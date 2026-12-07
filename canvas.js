@@ -1484,20 +1484,22 @@
       const inset = textOnly ? 0 : Math.min(8, node.w * .1);
       const color = style.strokeColor || fallbackColor;
       const source = node.textSource || (textOnly ? node.source : null);
-      const available = node.w - inset * 2;
+      const available = Math.max(1, node.w - inset * 2);
+      const layoutWidth = textOnly && Number.isFinite(source?.width) && source.width > 0
+        ? Math.max(available, source.width) : available;
       const font = size + "px Arial, system-ui, sans-serif";
       ctx.font = font;
       let layout = this.textLayouts.get(node);
-      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== available ||
+      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== layoutWidth ||
         layout?.font !== font || layout?.source !== source) {
         const value = node.body ? node.label + "\n" + node.body : String(node.label || "");
         const original = String(source?.originalText ?? source?.text ?? "");
         const unchanged = value.replace(/\r\n/g, "\n").trim() === original.replace(/\r\n/g, "\n").trim();
-        const narrower = textOnly && Number.isFinite(source?.width) && available < source.width - .01;
         const shortLabel = textOnly && !node.body && value.length <= 26 && !value.includes("\n");
         const lines = shortLabel ? [value] :
-          unchanged && source?.text && !narrower ? String(source.text).split(/\r?\n/) : wrap(ctx, value, available);
-        layout = { label: node.label, body: node.body, width: available, font, source, lines };
+          unchanged && source?.text ? String(source.text).split(/\r?\n/) : wrap(ctx, value, layoutWidth);
+        const textWidth = lines.reduce((width, line) => Math.max(width, ctx.measureText(line).width), 1);
+        layout = { label: node.label, body: node.body, width: layoutWidth, font, source, lines, textWidth };
         this.textLayouts.set(node, layout);
       }
       const { lines } = layout;
@@ -1505,7 +1507,8 @@
       ctx.textBaseline = "top";
       ctx.textAlign = align;
       const textHeight = Math.max(size, lineHeight) + lineHeight * Math.max(0, lines.length - 1);
-      const textScale = Math.min(1, Math.max(1, node.h - inset * 2) / textHeight);
+      const textScale = Math.min(1, available / layout.textWidth, available / layoutWidth,
+        Math.max(1, node.h - inset * 2) / textHeight);
       const height = textHeight * textScale;
       const startY = style.verticalAlign === "bottom" ? node.h - height - inset :
         style.verticalAlign === "middle" || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
@@ -1514,9 +1517,9 @@
       ctx.beginPath();
       ctx.rect(0, 0, node.w, node.h);
       ctx.clip();
-      ctx.translate(0, startY);
-      ctx.scale(1, textScale);
-      lines.forEach((line, index) => ctx.fillText(line, startX, index * lineHeight, available));
+      ctx.translate(startX, startY);
+      ctx.scale(textScale, textScale);
+      lines.forEach((line, index) => ctx.fillText(line, 0, index * lineHeight));
       ctx.restore();
     }
 
