@@ -460,7 +460,10 @@
     }
 
     destroy() {
+      this.destroyed = true;
       this.cancelNavigation();
+      for (const cached of this.images.values()) cached.preview?.close();
+      this.images.clear();
       clearTimeout(this.viewportTimer);
       this.observer.disconnect();
       this.mapObserver?.disconnect();
@@ -471,7 +474,10 @@
 
     setGraph(graph, { viewport } = {}) {
       this.cancelNavigation();
-      if (this.graph.assets !== graph.assets) this.images.clear();
+      if (this.graph.assets !== graph.assets) {
+        for (const cached of this.images.values()) cached.preview?.close();
+        this.images.clear();
+      }
       if (this.graph !== graph) this.blankTap = null;
       this.graph = graph;
       this.byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -571,6 +577,7 @@
 
     ensureGeometry() {
       if (!this.geometryDirty) return;
+      this.navigationOverview = null;
       this.visibleNodes = this.graph.nodes.filter((node) => !this.hidden.has(node.id));
       this.nodesWithBounds = this.visibleNodes.map((node) => ({ node, bounds: nodeBounds(node) }));
       this.boundsById = new Map(this.nodesWithBounds.map((entry) => [entry.node.id, entry]));
@@ -628,6 +635,48 @@
     cancelNavigation() {
       cancelAnimationFrame(this.navigationFrame);
       this.navigationFrame = 0;
+      this.navigationScene = null;
+    }
+
+    prepareNavigationScene(referenceZoom) {
+      if (this.navigationOverview) {
+        this.navigationScene = this.navigationOverview;
+        return;
+      }
+      const bounds = this.fullBounds;
+      if (!bounds) return;
+      const worldWidth = Math.max(1, bounds.right - bounds.left + 80);
+      const worldHeight = Math.max(1, bounds.bottom - bounds.top + 80);
+      const scale = Math.min(2, 4096 / worldWidth, 4096 / worldHeight,
+        Math.sqrt(8_000_000 / (worldWidth * worldHeight)));
+      const surface = document.createElement('canvas');
+      surface.width = Math.ceil(worldWidth * scale);
+      surface.height = Math.ceil(worldHeight * scale);
+      const camera = { x: (40 - bounds.left) * scale, y: (40 - bounds.top) * scale, zoom: scale };
+      const saved = { canvas: this.canvas, ctx: this.ctx, camera: this.camera,
+        selection: this.selection, groupSelection: this.groupSelection, navigationRasterizing: this.navigationRasterizing };
+      const ctx = surface.getContext('2d');
+      const background = this.graph.settings?.background || BACKGROUND;
+      const light = lightColor(background);
+      try {
+        this.canvas = surface;
+        this.ctx = ctx;
+        this.selection = null;
+        this.groupSelection = new Set();
+        this.navigationRasterizing = true;
+        // Raster scale controls memory, while line widths retain the trip's
+        // normal viewing scale instead of growing with the overview bitmap.
+        this.camera = { ...camera, zoom: Math.max(scale, referenceZoom) };
+        ctx.setTransform(scale, 0, 0, scale, camera.x, camera.y);
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        for (const entry of this.drawList) if (isFrame(entry.node)) this.paintNode(entry.node, light);
+        this.paintRoutes(bounds, this.drawList, background, light);
+        for (const entry of this.drawList) if (!isFrame(entry.node)) this.paintNode(entry.node, light);
+      } finally {
+        Object.assign(this, saved);
+      }
+      this.navigationScene = this.navigationOverview = { canvas: surface, camera };
     }
 
     navigate(id, fromId, { startAtNode = false } = {}) {
@@ -662,24 +711,59 @@
       const stops = [start, ...path.map(node => ({ point: center(node),
         zoom: clamp(start.zoom, Math.min(.74, width * .75 / node.w, height * .75 / node.h),
           Math.min(width * .75 / node.w, height * .75 / node.h, 1.4)) }))];
-      const hopDuration = Math.min(720, 3600 / path.length);
-      const duration = hopDuration * path.length;
-      const ease = t => t * t * (3 - 2 * t);
+      const times = [0];
+      for (let index = 1; index < stops.length; index++) {
+        const a = stops[index - 1], b = stops[index];
+        const pixels = Math.hypot(b.point.x - a.point.x, b.point.y - a.point.y) * Math.min(a.zoom, b.zoom);
+        const zoomTravel = Math.abs(Math.log(b.zoom / a.zoom));
+        times.push(times.at(-1) + clamp(180 + 500 * Math.log1p(pixels / (Math.min(width, height) * .5)) +
+          zoomTravel * 150, 180, 3000));
+      }
+      const duration = times.at(-1);
+      const cruise = stops.slice(1).map((stop, index) => Math.max(MIN, Math.min(stops[index].zoom, stop.zoom,
+        Math.min(width, height) * .65 / Math.max(1, Math.hypot(stop.point.x - stops[index].point.x,
+          stop.point.y - stops[index].point.y)))));
+      // Stay pulled back across long branches, rather than zooming all the way
+      // in and out at every intermediate node.
+      for (let index = 1; index < stops.length - 1; index++) {
+        stops[index].zoom = Math.min(stops[index].zoom, cruise[index - 1], cruise[index]);
+      }
+      const velocity = index => {
+        if (!index || index === stops.length - 1) return { x: 0, y: 0 };
+        const result = {};
+        for (const axis of ['x', 'y']) {
+          const before = (stops[index].point[axis] - stops[index - 1].point[axis]) / (times[index] - times[index - 1]);
+          const after = (stops[index + 1].point[axis] - stops[index].point[axis]) / (times[index + 1] - times[index]);
+          // Monotone tangents keep unevenly spaced hops from overshooting.
+          result[axis] = before * after > 0 ? 2 * before * after / (before + after) : 0;
+        }
+        return result;
+      };
+      const velocities = stops.map((_, index) => velocity(index));
+      this.prepareNavigationScene(Math.max(...stops.map(stop => stop.zoom)));
       const started = performance.now();
       const tick = now => {
         const elapsed = Math.min(duration, Math.max(0, now - started));
-        const hop = Math.min(path.length - 1, Math.floor(elapsed / hopDuration));
-        const progress = elapsed === duration ? 1 : (elapsed - hop * hopDuration) / hopDuration;
+        let hop = 0;
+        while (hop < path.length - 1 && elapsed >= times[hop + 1]) hop++;
+        const hopDuration = times[hop + 1] - times[hop];
+        const progress = elapsed === duration ? 1 : (elapsed - times[hop]) / hopDuration;
         const a = stops[hop], b = stops[hop + 1];
-        const amount = ease(progress);
-        const point = mix(a.point, b.point, amount);
-        const distance = Math.hypot(b.point.x - a.point.x, b.point.y - a.point.y);
-        const cruise = Math.max(MIN, Math.min(a.zoom * .72, b.zoom * .72,
-          Math.min(width, height) * .45 / Math.max(1, distance)));
+        const squared = progress * progress, cubed = squared * progress;
+        const amount = 3 * squared - 2 * cubed;
+        const point = {};
+        for (const axis of ['x', 'y']) point[axis] = a.point[axis] * (1 - amount) + b.point[axis] * amount +
+          hopDuration * (velocities[hop][axis] * (cubed - 2 * squared + progress) +
+            velocities[hop + 1][axis] * (cubed - squared));
         const base = Math.exp(Math.log(a.zoom) * (1 - amount) + Math.log(b.zoom) * amount);
-        const zoom = base * Math.exp(-(Math.sin(Math.PI * progress) ** 2) * Math.log(Math.min(a.zoom, b.zoom) / cruise));
+        const pullback = Math.max(0, Math.log(Math.min(a.zoom, b.zoom) / cruise[hop]));
+        const zoom = base * Math.exp(-(Math.sin(Math.PI * progress) ** 2) * pullback);
         this.setViewport({ x: width / 2 - point.x * zoom, y: height / 2 - point.y * zoom, zoom });
         this.navigationFrame = elapsed < duration ? requestAnimationFrame(tick) : 0;
+        if (!this.navigationFrame) {
+          this.navigationScene = null;
+          this.sceneCache = null;
+        }
       };
       this.navigationFrame = requestAnimationFrame(tick);
     }
@@ -1270,6 +1354,7 @@
     }
 
     draw(cameraOnly = false) {
+      if (this.destroyed) return;
       // Content and selection redraws invalidate the camera-only bitmap.
       if (!cameraOnly || this.geometryDirty) this.sceneCache = null;
       if (this.frame) return;
@@ -1304,6 +1389,17 @@
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, width, height);
       if (this.graph.settings?.grid !== false) this.paintGrid(ctx, x, y, zoom, light);
+      if (this.navigationScene) {
+        const scene = this.navigationScene;
+        const scale = zoom / scene.camera.zoom;
+        ctx.setTransform(dpr * scale, 0, 0, dpr * scale,
+          (x - scene.camera.x * scale) * dpr, (y - scene.camera.y * scale) * dpr);
+        ctx.drawImage(scene.canvas, 0, 0);
+        ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
+        this.paintControls(light, background);
+        if (this.minimap) this.paintMinimap();
+        return;
+      }
       const cached = this.sceneCache;
       const ratio = cached ? zoom / cached.camera.zoom : 0;
       const shiftX = cached ? x - cached.camera.x * ratio : 0;
@@ -1531,13 +1627,31 @@
       let cached = this.images.get(node.assetId);
       if (url && cached?.url !== url) {
         const image = new Image();
-        image.onload = () => this.draw();
+        image.onload = () => {
+          if (this.images.get(node.assetId) !== cached) return;
+          this.navigationOverview = null;
+          // Decode a small travel preview ahead of time. Drawing the original
+          // multi-megapixel images during a jump can block the main thread.
+          if (window.createImageBitmap) {
+            const ratio = Math.min(1, 768 / Math.max(image.naturalWidth, image.naturalHeight));
+            cached.previewReady = window.createImageBitmap(image, {
+              resizeWidth: Math.max(1, Math.round(image.naturalWidth * ratio)),
+              resizeHeight: Math.max(1, Math.round(image.naturalHeight * ratio)), resizeQuality: 'low',
+            }).then(preview => {
+              if (this.images.get(node.assetId) !== cached) { preview.close(); return; }
+              cached.preview = preview;
+              this.navigationOverview = null;
+            }).catch(() => {});
+          }
+          this.draw();
+        };
         cached = { image, url };
         this.images.set(node.assetId, cached);
         image.src = url;
       }
-      const image = url ? cached?.image : null;
-      if (!image?.complete || !image.naturalWidth) {
+      const original = url ? cached?.image : null;
+      const image = this.navigationRasterizing && cached?.preview || original;
+      if (!original?.complete || !original.naturalWidth) {
         ctx.fillStyle = "#8f8f8f22";
         ctx.fillRect(0, 0, node.w, node.h);
         const inset = Math.min(8, node.w * .1);
@@ -1554,7 +1668,8 @@
       }
       const crop = node.source?.crop;
       if (crop?.width > 0 && crop.height > 0) {
-        ctx.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, node.w, node.h);
+        const ratioX = image.width / original.naturalWidth, ratioY = image.height / original.naturalHeight;
+        ctx.drawImage(image, crop.x * ratioX, crop.y * ratioY, crop.width * ratioX, crop.height * ratioY, 0, 0, node.w, node.h);
       } else {
         ctx.drawImage(image, 0, 0, node.w, node.h);
       }
