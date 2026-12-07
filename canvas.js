@@ -431,6 +431,7 @@
           this.syncCursor();
         }
         if (event.key === "Escape") {
+          this.cancelNavigation();
           this.cancelConnection();
           this.cancelMarquee();
           this.blankTap = null;
@@ -459,6 +460,7 @@
     }
 
     destroy() {
+      this.cancelNavigation();
       clearTimeout(this.viewportTimer);
       this.observer.disconnect();
       this.mapObserver?.disconnect();
@@ -468,6 +470,7 @@
     }
 
     setGraph(graph, { viewport } = {}) {
+      this.cancelNavigation();
       if (this.graph.assets !== graph.assets) this.images.clear();
       if (this.graph !== graph) this.blankTap = null;
       this.graph = graph;
@@ -507,6 +510,7 @@
     }
 
     setSelection(id, kind = "node") {
+      this.cancelNavigation();
       this.selection = id == null ? null : { id, kind };
       this.draw();
     }
@@ -595,6 +599,7 @@
     }
 
     fit(nodes) {
+      this.cancelNavigation();
       this.ensureGeometry();
       const targets = Array.isArray(nodes) ? nodes : [nodes];
       const bounds = nodes == null ? this.fullBounds : combinedBounds(targets
@@ -610,6 +615,7 @@
     }
 
     focus(id) {
+      this.cancelNavigation();
       const node = this.byId.get(id);
       if (!node) return;
       const position = center(node);
@@ -619,7 +625,65 @@
       this.setViewport({ x: width / 2 - position.x * zoom, y: height / 2 - position.y * zoom, zoom });
     }
 
+    cancelNavigation() {
+      cancelAnimationFrame(this.navigationFrame);
+      this.navigationFrame = 0;
+    }
+
+    navigate(id, fromId) {
+      this.cancelNavigation();
+      const target = this.byId.get(id);
+      if (!target) return;
+      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+        this.focus(id);
+        return;
+      }
+      this.ensureGeometry();
+      const parents = new Map([[fromId, null]]);
+      const queue = this.byId.has(fromId) ? [fromId] : [];
+      // Connections are traversable in both directions, including graph links.
+      for (let index = 0; index < queue.length && !parents.has(id); index++) {
+        const here = queue[index];
+        for (const edge of this.edgesByNode.get(here) || []) {
+          const next = edge.from === here ? edge.to : edge.from;
+          if (!this.byId.has(next) || this.hidden.has(next) || parents.has(next)) continue;
+          parents.set(next, here);
+          queue.push(next);
+        }
+      }
+      const path = [];
+      if (parents.has(id) && id !== fromId) {
+        for (let next = id; next !== fromId; next = parents.get(next)) path.push(this.byId.get(next));
+        path.reverse();
+      } else path.push(target);
+      const { width, height } = this.canvas.getBoundingClientRect();
+      const start = { point: this.toWorld({ x: width / 2, y: height / 2 }), zoom: this.camera.zoom };
+      const stops = [start, ...path.map(node => ({ point: center(node),
+        zoom: clamp(start.zoom, Math.min(.74, width * .75 / node.w, height * .75 / node.h),
+          Math.min(width * .75 / node.w, height * .75 / node.h, 1.4)) }))];
+      const hopDuration = Math.min(240, 1200 / path.length);
+      const duration = hopDuration * path.length;
+      const ease = t => t * t * (3 - 2 * t);
+      const started = performance.now();
+      const tick = now => {
+        const elapsed = Math.min(duration, Math.max(0, now - started));
+        const hop = Math.min(path.length - 1, Math.floor(elapsed / hopDuration));
+        const progress = elapsed === duration ? 1 : (elapsed - hop * hopDuration) / hopDuration;
+        const a = stops[hop], b = stops[hop + 1];
+        const amount = ease(progress);
+        const point = mix(a.point, b.point, amount);
+        const distance = Math.hypot(b.point.x - a.point.x, b.point.y - a.point.y);
+        const cruise = Math.max(MIN, Math.min(a.zoom, b.zoom, Math.min(width, height) * .7 / Math.max(1, distance)));
+        const base = Math.exp(Math.log(a.zoom) * (1 - amount) + Math.log(b.zoom) * amount);
+        const zoom = base * Math.exp(-(Math.sin(Math.PI * progress) ** 2) * Math.log(Math.min(a.zoom, b.zoom) / cruise));
+        this.setViewport({ x: width / 2 - point.x * zoom, y: height / 2 - point.y * zoom, zoom });
+        this.navigationFrame = elapsed < duration ? requestAnimationFrame(tick) : 0;
+      };
+      this.navigationFrame = requestAnimationFrame(tick);
+    }
+
     zoomBy(factor, origin) {
+      this.cancelNavigation();
       const { width, height } = this.canvas.getBoundingClientRect();
       const point = origin || { x: width / 2, y: height / 2 };
       const world = this.toWorld(point);
@@ -880,6 +944,7 @@
     }
 
     pointerDown(event) {
+      this.cancelNavigation();
       const screen = this.pointerPosition(event);
       const time = number(event.timeStamp, performance.now());
       const firstTap = this.blankTap;
@@ -1145,6 +1210,7 @@
     }
 
     wheel(event) {
+      this.cancelNavigation();
       event.preventDefault();
       this.blankTap = null;
       const unit = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 360 : 1;

@@ -557,7 +557,8 @@
     status(count ? `Selected ${count.toLocaleString()} ${count === 1 ? 'box' : 'boxes'}` : 'Selection cleared');
   }
 
-  function revealNode(id) {
+  function revealNode(id, animate = false) {
+    const from = selection.kind === 'node' ? selection.id : null;
     let expanded = false;
     for (let parent = tree.parent.get(id); parent; parent = tree.parent.get(parent)) {
       expanded = collapsed.delete(parent) || expanded;
@@ -568,7 +569,8 @@
       else canvas.setCollapsed(collapsed);
       if (!$('outlineSearch').value && imageQueryNodeId == null) renderOutline();
     }
-    select(id, 'node', true);
+    select(id, 'node', !animate);
+    if (animate) canvas.navigate(id, from);
     scheduleSave();
   }
 
@@ -853,7 +855,7 @@
         score.textContent = `Image · similarity ${result.image.score.toFixed(2)}`;
         copy.append(score);
       }
-      button.addEventListener('click', () => { if (job === searchJob) revealNode(result.id); });
+      button.addEventListener('click', () => { if (job === searchJob) revealNode(result.id, true); });
       outlineRows.set(result.id, button);
       resultRows.append(button);
     }
