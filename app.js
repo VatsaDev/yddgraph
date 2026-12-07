@@ -558,7 +558,12 @@
   }
 
   function revealNode(id, animate = false) {
-    const from = selection.kind === 'node' ? selection.id : null;
+    let from = selection.kind === 'node' ? selection.id : null;
+    const startAtRoot = !tree.nodes.has(from);
+    if (startAtRoot) {
+      from = id;
+      for (let parent = tree.parent.get(from); parent; parent = tree.parent.get(from)) from = parent;
+    }
     let expanded = false;
     for (let parent = tree.parent.get(id); parent; parent = tree.parent.get(parent)) {
       expanded = collapsed.delete(parent) || expanded;
@@ -570,7 +575,7 @@
       if (!$('outlineSearch').value && imageQueryNodeId == null) renderOutline();
     }
     select(id, 'node', !animate);
-    if (animate) canvas.navigate(id, from);
+    if (animate) canvas.navigate(id, from, { startAtNode: startAtRoot });
     scheduleSave();
   }
 

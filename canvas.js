@@ -630,7 +630,7 @@
       this.navigationFrame = 0;
     }
 
-    navigate(id, fromId) {
+    navigate(id, fromId, { startAtNode = false } = {}) {
       this.cancelNavigation();
       const target = this.byId.get(id);
       if (!target) return;
@@ -639,6 +639,7 @@
         return;
       }
       this.ensureGeometry();
+      if (startAtNode && this.byId.has(fromId)) this.focus(fromId);
       const parents = new Map([[fromId, null]]);
       const queue = this.byId.has(fromId) ? [fromId] : [];
       // Connections are traversable in both directions, including graph links.
@@ -661,7 +662,7 @@
       const stops = [start, ...path.map(node => ({ point: center(node),
         zoom: clamp(start.zoom, Math.min(.74, width * .75 / node.w, height * .75 / node.h),
           Math.min(width * .75 / node.w, height * .75 / node.h, 1.4)) }))];
-      const hopDuration = Math.min(240, 1200 / path.length);
+      const hopDuration = Math.min(720, 3600 / path.length);
       const duration = hopDuration * path.length;
       const ease = t => t * t * (3 - 2 * t);
       const started = performance.now();
@@ -673,7 +674,8 @@
         const amount = ease(progress);
         const point = mix(a.point, b.point, amount);
         const distance = Math.hypot(b.point.x - a.point.x, b.point.y - a.point.y);
-        const cruise = Math.max(MIN, Math.min(a.zoom, b.zoom, Math.min(width, height) * .7 / Math.max(1, distance)));
+        const cruise = Math.max(MIN, Math.min(a.zoom * .72, b.zoom * .72,
+          Math.min(width, height) * .45 / Math.max(1, distance)));
         const base = Math.exp(Math.log(a.zoom) * (1 - amount) + Math.log(b.zoom) * amount);
         const zoom = base * Math.exp(-(Math.sin(Math.PI * progress) ** 2) * Math.log(Math.min(a.zoom, b.zoom) / cruise));
         this.setViewport({ x: width / 2 - point.x * zoom, y: height / 2 - point.y * zoom, zoom });
