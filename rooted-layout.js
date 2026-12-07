@@ -507,14 +507,7 @@
       if (graph.extras?.source !== 'excalidraw' || !node.source || locked(node)) return node;
       let { w, h } = node;
       if (node.kind === 'text') {
-        if (w > 265) {
-          const lineHeight = (node.style?.fontSize || 18) * (node.style?.lineHeight || 1.24);
-          const lines = [node.label, node.body].join('\n').split('\n');
-          const count = lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length * lineHeight * .46 / 265)), 0);
-          h = Math.max(h, count * lineHeight);
-          w = 265;
-        }
-        h = Math.min(330,h);
+        ({ w, h } = window.LGFText.preferredBox(node));
       } else if (node.kind === 'image') {
         const scale = Math.min(1,270/w,165/h);
         if (scale < 1-1e-8) { w *= scale; h *= scale; }

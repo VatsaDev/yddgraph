@@ -670,9 +670,9 @@
         ctx.setTransform(scale, 0, 0, scale, camera.x, camera.y);
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
-        for (const entry of this.drawList) if (isFrame(entry.node)) this.paintNode(entry.node, light);
-        this.paintRoutes(bounds, this.drawList, background, light);
-        for (const entry of this.drawList) if (!isFrame(entry.node)) this.paintNode(entry.node, light);
+        for (const entry of this.drawList) if (isFrame(entry.node)) this.paintNode(entry.node, light, undefined, true);
+        this.paintRoutes(bounds, this.drawList, background, light, true);
+        for (const entry of this.drawList) if (!isFrame(entry.node)) this.paintNode(entry.node, light, undefined, true);
       } finally {
         Object.assign(this, saved);
       }
@@ -1385,6 +1385,8 @@
       const ctx = this.ctx;
       const background = this.graph.settings?.background || BACKGROUND;
       const light = lightColor(background);
+      const area = cameraBounds(this.camera, width, height, 72);
+      const visible = this.drawList.filter(entry => intersects(entry.bounds, area));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, width, height);
@@ -1396,6 +1398,7 @@
           (x - scene.camera.x * scale) * dpr, (y - scene.camera.y * scale) * dpr);
         ctx.drawImage(scene.canvas, 0, 0);
         ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
+        this.paintTextLayer(area, visible, light, background);
         this.paintControls(light, background);
         if (this.minimap) this.paintMinimap();
         return;
@@ -1412,22 +1415,21 @@
         ctx.drawImage(cached.canvas, 0, 0, width, height);
         ctx.restore();
         ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
+        this.paintTextLayer(area, visible, light, background);
         if (!this.drag || this.drag.type !== "pan") this.paintControls(light, background);
         if (this.minimap) this.paintMinimap();
         return;
       }
-      const area = cameraBounds(this.camera, width, height, 72);
       const marquee = this.drag?.type === "marquee" ? this.drag.box : null;
       ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
-      const visible = this.drawList.filter((entry) => intersects(entry.bounds, area));
-      const paint = (entry) => this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined);
+      const paint = (entry) => this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined, true);
       for (const entry of visible) if (isFrame(entry.node)) paint(entry);
-      this.paintRoutes(area, visible, background, light);
+      this.paintRoutes(area, visible, background, light, true);
       for (const entry of visible) if (!isFrame(entry.node)) paint(entry);
-      // Capture once, then pan/pinch this surface until input settles. Text is
-      // retained in the bitmap at every zoom, and rebuilt sharply on idle.
+      // Cache geometry only. Visible text is always drawn at the current device
+      // resolution, without rebuilding routes, decoding images, or rewrapping.
       if (!this.drag || ["pan", "pinch"].includes(this.drag.type)) {
         const surface = cached?.canvas || document.createElement("canvas");
         surface.width = this.canvas.width;
@@ -1435,6 +1437,7 @@
         surface.getContext("2d").drawImage(this.canvas, 0, 0);
         this.sceneCache = { canvas: surface, camera: { ...this.camera }, width, height, dpr };
       }
+      this.paintTextLayer(area, visible, light, background);
       if (this.guides) this.paintGuides(light);
       if (this.connection) this.paintConnection(light);
       if (marquee) this.paintMarquee(marquee, light);
@@ -1454,7 +1457,7 @@
       }
     }
 
-    paintNode(node, light, inMarquee) {
+    paintNode(node, light, inMarquee, geometryOnly = false) {
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
       const style = node.style || {};
@@ -1470,8 +1473,8 @@
         ctx.rotate(style.angle);
         ctx.translate(-node.w / 2, -node.h / 2);
       }
-      if (imported) this.paintImported(node, style, light);
-      else this.paintCard(node, light, selected || target);
+      if (imported) this.paintImported(node, style, light, geometryOnly);
+      else this.paintCard(node, light, selected || target, geometryOnly);
       if (imported && (selected || target)) {
         ctx.strokeStyle = light ? ACCENT : LIGHT_ACCENT;
         ctx.lineWidth = 1.35 / zoom;
@@ -1481,7 +1484,34 @@
       ctx.restore();
     }
 
-    paintCard(node, light, highlighted) {
+    paintTextLayer(area, visible, light, background) {
+      for (const route of this.edgeStack) if (route.edge.label && intersects(route.bounds, area) &&
+        number(route.edge.textStyle?.opacity, 100) > 0) this.paintEdgeLabel(this.ctx, route, background, light);
+      for (const { node } of visible) {
+        if (node.kind === 'image' || !(node.label || node.body)) continue;
+        const ctx = this.ctx, style = node.style || {};
+        const imported = Boolean(node.source) || style && !['node', 'branch', 'root', 'card'].includes(node.kind);
+        ctx.save();
+        ctx.translate(node.x, node.y);
+        if (style.angle) {
+          ctx.translate(node.w / 2, node.h / 2);
+          ctx.rotate(style.angle);
+          ctx.translate(-node.w / 2, -node.h / 2);
+        }
+        if (imported) {
+          const color = style.strokeColor || (light ? '#262626' : '#dddddd');
+          ctx.globalAlpha = clamp(number(style.opacity, 100) / 100, 0, 1);
+          if (isFrame(node)) {
+            ctx.font = '13px system-ui, sans-serif';
+            ctx.fillStyle = color;
+            ctx.fillText(node.label, 0, -7);
+          } else this.paintImportedText(node, color);
+        } else this.paintCardText(node, light);
+        ctx.restore();
+      }
+    }
+
+    paintCard(node, light, highlighted, geometryOnly = false) {
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
       const root = node.kind === "root";
@@ -1497,28 +1527,37 @@
       ctx.lineWidth = (highlighted ? 1.35 : .75) / zoom;
       ctx.stroke();
       ctx.globalAlpha = 1;
+      if (!geometryOnly) this.paintCardText(node, light);
+    }
+
+    paintCardText(node, light) {
+      const ctx = this.ctx;
+      const root = node.kind === 'root', branch = node.kind === 'branch';
+      const middle = node.h / 2;
       const left = Math.min(12, node.w * .15);
       const available = node.w - left * 2;
       const size = root ? 16 : 14;
-      const lineHeight = size + 3;
-      const titleFont = (root ? "600 " : branch ? "550 " : "400 ") + size + "px system-ui, sans-serif";
-      const noteFont = "11px system-ui, sans-serif";
-      const noteLineHeight = 14;
-      const gap = 3;
+      const weight = root ? '600 ' : branch ? '550 ' : '400 ';
+      const baseFont = weight + size + 'px system-ui, sans-serif';
       let layout = this.textLayouts.get(node);
       if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== node.w ||
-        layout?.height !== node.h || layout?.font !== titleFont) {
+        layout?.height !== node.h || layout?.font !== baseFont) {
         const contentHeight = node.h - Math.min(12, node.h * .15);
-        const noteSpace = node.body && contentHeight >= lineHeight + noteLineHeight + gap ? noteLineHeight + gap : 0;
-        const titleLimit = Math.max(1, Math.floor((contentHeight - noteSpace) / lineHeight));
+        ctx.font = baseFont;
+        const value = (node.label || 'Untitled') + (node.body ? '\n' + node.body : '');
+        const fitted = window.LGFText.fit(ctx, value, available, contentHeight, { size, lineHeight: 1.24 });
+        const titleFont = weight + fitted.size + 'px system-ui, sans-serif';
+        const noteFont = fitted.size * .78 + 'px system-ui, sans-serif';
         ctx.font = titleFont;
-        const titles = wrap(ctx, node.label || "Untitled", available, titleLimit);
-        const noteLimit = Math.floor((contentHeight - titles.length * lineHeight - gap) / noteLineHeight);
+        const titles = wrap(ctx, node.label || 'Untitled', available);
         ctx.font = noteFont;
-        const notes = node.body && noteLimit > 0 ? wrap(ctx, node.body, available, noteLimit) : [];
-        layout = { label: node.label, body: node.body, width: node.w, height: node.h, font: titleFont, titles, notes };
+        const notes = node.body ? wrap(ctx, node.body, available) : [];
+        layout = { label: node.label, body: node.body, width: node.w, height: node.h, font: baseFont,
+          titles, notes, titleFont, noteFont, lineHeight: fitted.lineHeight,
+          noteLineHeight: fitted.lineHeight * .78, gap: notes.length ? fitted.size * .12 : 0 };
         this.textLayouts.set(node, layout);
       }
+      const { titleFont, noteFont, lineHeight, noteLineHeight, gap } = layout;
       ctx.save();
       ctx.beginPath();
       ctx.rect(left, 0, available, node.h);
@@ -1530,17 +1569,17 @@
       const titleHeight = layout.titles.length * lineHeight;
       const textHeight = titleHeight + (layout.notes.length ? gap + layout.notes.length * noteLineHeight : 0);
       const startY = middle - textHeight / 2;
-      layout.titles.forEach((line, index) => ctx.fillText(line, left, startY + (index + .5) * lineHeight, available));
+      layout.titles.forEach((line, index) => ctx.fillText(line, left, startY + (index + .5) * lineHeight));
       if (layout.notes.length) {
         ctx.fillStyle = light ? "#666666" : "#aaaaaa";
         ctx.font = noteFont;
         const noteY = startY + titleHeight + gap;
-        layout.notes.forEach((line, index) => ctx.fillText(line, left, noteY + (index + .5) * noteLineHeight, available));
+        layout.notes.forEach((line, index) => ctx.fillText(line, left, noteY + (index + .5) * noteLineHeight));
       }
       ctx.restore();
     }
 
-    paintImported(node, style, light) {
+    paintImported(node, style, light, geometryOnly = false) {
       const ctx = this.ctx;
       const zoom = this.camera.zoom;
       const stroke = style.strokeColor || (light ? "#262626" : "#dddddd");
@@ -1557,13 +1596,13 @@
           importShape(ctx, node, style);
           ctx.stroke();
         }
-        if (node.kind === "frame" || node.kind === "magicframe") {
+        if (!geometryOnly && (node.kind === "frame" || node.kind === "magicframe")) {
           ctx.font = "13px system-ui, sans-serif";
           ctx.fillStyle = stroke;
           ctx.fillText(node.label, 0, -7);
         }
       }
-      if (!["image", "frame", "magicframe"].includes(node.kind) && (node.label || node.body)) {
+      if (!geometryOnly && !["image", "frame", "magicframe"].includes(node.kind) && (node.label || node.body)) {
         this.paintImportedText(node, stroke);
       }
       ctx.globalAlpha = 1;
@@ -1576,36 +1615,27 @@
       if (size <= 0) return;
       const textOnly = node.kind === "text";
       const align = style.textAlign || (textOnly ? "left" : "center");
-      const lineHeight = size * number(style.lineHeight, 1.18);
+      const lineHeight = number(style.lineHeight, 1.18);
       const inset = textOnly ? 0 : Math.min(8, node.w * .1);
       const color = style.strokeColor || fallbackColor;
-      const source = node.textSource || (textOnly ? node.source : null);
       const available = Math.max(1, node.w - inset * 2);
-      const layoutWidth = textOnly && Number.isFinite(source?.width) && source.width > 0
-        ? Math.max(available, source.width) : available;
+      const availableHeight = Math.max(1, node.h - inset * 2);
       const font = size + "px Arial, system-ui, sans-serif";
       ctx.font = font;
       let layout = this.textLayouts.get(node);
-      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== layoutWidth ||
-        layout?.font !== font || layout?.source !== source) {
+      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== available ||
+        layout?.height !== availableHeight || layout?.font !== font || layout?.lineRatio !== lineHeight) {
         const value = node.body ? node.label + "\n" + node.body : String(node.label || "");
-        const original = String(source?.originalText ?? source?.text ?? "");
-        const unchanged = value.replace(/\r\n/g, "\n").trim() === original.replace(/\r\n/g, "\n").trim();
-        const shortLabel = textOnly && !node.body && value.length <= 26 && !value.includes("\n");
-        const lines = shortLabel ? [value] :
-          unchanged && source?.text ? String(source.text).split(/\r?\n/) : wrap(ctx, value, layoutWidth);
-        const textWidth = lines.reduce((width, line) => Math.max(width, ctx.measureText(line).width), 1);
-        layout = { label: node.label, body: node.body, width: layoutWidth, font, source, lines, textWidth };
+        const fitted = window.LGFText.fit(ctx, value, available, availableHeight, { size, lineHeight });
+        layout = { label: node.label, body: node.body, width: available, height: availableHeight,
+          font, lineRatio: lineHeight, ...fitted };
         this.textLayouts.set(node, layout);
       }
       const { lines } = layout;
       ctx.fillStyle = color;
       ctx.textBaseline = "top";
       ctx.textAlign = align;
-      const textHeight = Math.max(size, lineHeight) + lineHeight * Math.max(0, lines.length - 1);
-      const textScale = Math.min(1, available / layout.textWidth, available / layoutWidth,
-        Math.max(1, node.h - inset * 2) / textHeight);
-      const height = textHeight * textScale;
+      const height = lines.length * layout.lineHeight;
       const startY = style.verticalAlign === "bottom" ? node.h - height - inset :
         style.verticalAlign === "middle" || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
       const startX = align === "center" ? node.w / 2 : align === "right" ? node.w - inset : inset;
@@ -1614,8 +1644,8 @@
       ctx.rect(0, 0, node.w, node.h);
       ctx.clip();
       ctx.translate(startX, startY);
-      ctx.scale(textScale, textScale);
-      lines.forEach((line, index) => ctx.fillText(line, 0, index * lineHeight));
+      ctx.font = layout.size + 'px Arial, system-ui, sans-serif';
+      lines.forEach((line, index) => ctx.fillText(line, 0, index * layout.lineHeight));
       ctx.restore();
     }
 
@@ -1675,7 +1705,7 @@
       }
     }
 
-    paintRoutes(area, nodes, background, light) {
+    paintRoutes(area, nodes, background, light, geometryOnly = false) {
       const routes = this.edgeStack.filter((route) => intersects(route.bounds, area));
       if (!routes.length) return;
       const layer = this.edgeLayer;
@@ -1688,7 +1718,7 @@
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       for (const route of routes) this.paintEdge(ctx, route, background, light);
-      for (const route of routes) if (route.edge.label && number(route.edge.textStyle?.opacity, 100) > 0) {
+      for (const route of routes) if (!geometryOnly && route.edge.label && number(route.edge.textStyle?.opacity, 100) > 0) {
         this.paintEdgeLabel(ctx, route, background, light);
       }
 
