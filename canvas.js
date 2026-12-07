@@ -459,6 +459,7 @@
     }
 
     destroy() {
+      clearTimeout(this.viewportTimer);
       this.observer.disconnect();
       this.mapObserver?.disconnect();
       this.mapListener?.();
@@ -549,12 +550,19 @@
     }
 
     setViewport(viewport) {
+      if (this.geometryDirty) this.sceneCache = null;
+      this.viewportActive = true;
+      clearTimeout(this.viewportTimer);
+      this.viewportTimer = setTimeout(() => {
+        this.viewportActive = false;
+        this.draw();
+      }, 120);
       this.camera = {
         x: number(viewport.x, this.camera.x), y: number(viewport.y, this.camera.y),
         zoom: clamp(number(viewport.zoom, this.camera.zoom), MIN, MAX),
       };
       this.callbacks.onViewport?.(this.getViewport());
-      this.draw();
+      this.draw(true);
     }
 
     ensureGeometry() {
@@ -1142,7 +1150,8 @@
       const unit = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 360 : 1;
       const dx = number(event.deltaX, 0) * unit;
       const dy = number(event.deltaY, 0) * unit;
-      if (event.ctrlKey) {
+      const mouseWheel = event.deltaMode !== 0 || !dx && Number.isInteger(dy) && Math.abs(dy) >= 100 && dy % 50 === 0;
+      if (event.ctrlKey || mouseWheel && !event.shiftKey) {
         if (dy) this.zoomBy(Math.exp(-clamp(dy, -160, 160) * .0024), this.pointerPosition(event));
       } else if (dx || dy) {
         const shift = event.shiftKey && !dx;
@@ -1192,7 +1201,9 @@
         y: y + (yGuide ? sy.offset : Math.abs(gy) <= threshold ? gy : 0) };
     }
 
-    draw() {
+    draw(cameraOnly = false) {
+      // Content and selection redraws invalidate the camera-only bitmap.
+      if (!cameraOnly || this.geometryDirty) this.sceneCache = null;
       if (this.frame) return;
       this.frame = requestAnimationFrame(() => {
         this.frame = 0;
@@ -1225,6 +1236,22 @@
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, width, height);
       if (this.graph.settings?.grid !== false) this.paintGrid(ctx, x, y, zoom, light);
+      const cached = this.sceneCache;
+      const ratio = cached ? zoom / cached.camera.zoom : 0;
+      const shiftX = cached ? x - cached.camera.x * ratio : 0;
+      const shiftY = cached ? y - cached.camera.y * ratio : 0;
+      if (this.viewportActive && cached && cached.dpr === dpr && cached.width === width && cached.height === height &&
+        ratio >= .5 && ratio <= 2 && Math.abs(shiftX) < width * .25 && Math.abs(shiftY) < height * .25) {
+        ctx.save();
+        ctx.setTransform(dpr * ratio, 0, 0, dpr * ratio,
+          (x - cached.camera.x * ratio) * dpr, (y - cached.camera.y * ratio) * dpr);
+        ctx.drawImage(cached.canvas, 0, 0, width, height);
+        ctx.restore();
+        ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
+        if (!this.drag || this.drag.type !== "pan") this.paintControls(light, background);
+        if (this.minimap) this.paintMinimap();
+        return;
+      }
       const area = cameraBounds(this.camera, width, height, 72);
       const marquee = this.drag?.type === "marquee" ? this.drag.box : null;
       ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
@@ -1235,6 +1262,15 @@
       for (const entry of visible) if (isFrame(entry.node)) paint(entry);
       this.paintRoutes(area, visible, background, light);
       for (const entry of visible) if (!isFrame(entry.node)) paint(entry);
+      // Capture once, then pan/pinch this surface until input settles. Text is
+      // retained in the bitmap at every zoom, and rebuilt sharply on idle.
+      if (!this.drag || ["pan", "pinch"].includes(this.drag.type)) {
+        const surface = cached?.canvas || document.createElement("canvas");
+        surface.width = this.canvas.width;
+        surface.height = this.canvas.height;
+        surface.getContext("2d").drawImage(this.canvas, 0, 0);
+        this.sceneCache = { canvas: surface, camera: { ...this.camera }, width, height, dpr };
+      }
       if (this.guides) this.paintGuides(light);
       if (this.connection) this.paintConnection(light);
       if (marquee) this.paintMarquee(marquee, light);
@@ -1498,27 +1534,33 @@
       const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
       if (!alpha || blank(color)) return;
       const corner = route.rounded ?? (style.roundness && !edge.source?.elbowed ? .14 : 0);
-      const path = new Path2D();
-      path.moveTo(points[0].x, points[0].y);
-      if (curve) {
-        for (let i = 1; i + 2 < points.length; i += 3) {
-          const [first, last, end] = points.slice(i, i + 3);
-          path.bezierCurveTo(first.x, first.y, last.x, last.y, end.x, end.y);
-        }
-      } else if (corner && points.length > 2) {
-        for (let i = 1; i < points.length - 1; i++) {
-          const amount = window.LGFRoutes.cornerAmount(corner, i);
-          if (!amount) {
-            path.lineTo(points[i].x, points[i].y);
-            continue;
+      let path = route.path;
+      if (!path || route.pathPoints !== points || route.pathCorner !== corner) {
+        path = new Path2D();
+        path.moveTo(points[0].x, points[0].y);
+        if (curve) {
+          for (let i = 1; i + 2 < points.length; i += 3) {
+            const [first, last, end] = points.slice(i, i + 3);
+            path.bezierCurveTo(first.x, first.y, last.x, last.y, end.x, end.y);
           }
-          const [before, turn, after] = window.LGFRoutes.roundedCorner(points[i - 1], points[i], points[i + 1], amount);
-          path.lineTo(before.x, before.y);
-          path.quadraticCurveTo(turn.x, turn.y, after.x, after.y);
+        } else if (corner && points.length > 2) {
+          for (let i = 1; i < points.length - 1; i++) {
+            const amount = window.LGFRoutes.cornerAmount(corner, i);
+            if (!amount) {
+              path.lineTo(points[i].x, points[i].y);
+              continue;
+            }
+            const [before, turn, after] = window.LGFRoutes.roundedCorner(points[i - 1], points[i], points[i + 1], amount);
+            path.lineTo(before.x, before.y);
+            path.quadraticCurveTo(turn.x, turn.y, after.x, after.y);
+          }
+          path.lineTo(points.at(-1).x, points.at(-1).y);
+        } else {
+          for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
         }
-        path.lineTo(points.at(-1).x, points.at(-1).y);
-      } else {
-        for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
+        route.path = path;
+        route.pathPoints = points;
+        route.pathCorner = corner;
       }
       const arrowLength = Math.hypot(points.at(-1).x - points[0].x, points.at(-1).y - points[0].y);
       const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32),
