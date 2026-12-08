@@ -482,6 +482,7 @@
       this.graph = graph;
       this.fontSizes = window.LGFText.fontSizes(graph);      // Existing files keep their geometry until Auto format has sized their      // boxes for the hierarchy. This avoids clipping larger new headings.      for (const node of graph.nodes) if (node.textLayoutVersion !== 1) this.fontSizes.set(node.id, window.LGFText.baseSize(graph));
       this.byId = new Map(graph.nodes.map((node) => [node.id, node]));
+      this.syncTextBounds();
       if (this.hoverNodeId != null && !this.byId.has(this.hoverNodeId)) this.clearNodeHover();
       this.geometryDirty = true;
       if (viewport && typeof viewport === "object") this.setViewport(viewport);
@@ -581,6 +582,7 @@
       this.navigationOverview = null;
       this.visibleNodes = this.graph.nodes.filter((node) => !this.hidden.has(node.id));
       this.nodesWithBounds = this.visibleNodes.map((node) => ({ node, bounds: nodeBounds(node) }));
+      this.imageEntries = this.nodesWithBounds.filter(entry => entry.node.kind === 'image');
       this.boundsById = new Map(this.nodesWithBounds.map((entry) => [entry.node.id, entry]));
       this.edgesByNode = new Map();
       for (const edge of this.graph.edges) {
@@ -1377,72 +1379,87 @@
       return { width, height, dpr };
     }
 
+    prepareViewportScene(width, height, dpr, background, light) {
+      const desired = Math.min(512, Math.max(256, Math.min(width, height) * .65));
+      const budget = 16_000_000 / (dpr * dpr);
+      const allowed = (Math.sqrt((width - height) ** 2 + 4 * budget) - width - height) / 4;
+      const margin = Math.max(96, Math.min(desired, allowed));
+      const renderWidth = width + margin * 2, renderHeight = height + margin * 2;
+      const renderDpr = Math.min(dpr, Math.sqrt(16_000_000 / (renderWidth * renderHeight)));
+      const surface = this.sceneCache?.canvas || document.createElement('canvas');
+      const pixelWidth = Math.ceil(renderWidth * renderDpr), pixelHeight = Math.ceil(renderHeight * renderDpr);
+      if (surface.width !== pixelWidth) surface.width = pixelWidth;
+      if (surface.height !== pixelHeight) surface.height = pixelHeight;
+      const ctx = surface.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);ctx.clearRect(0, 0, surface.width, surface.height);
+      const camera = { ...this.camera }, bounds = cameraBounds(camera, width, height, margin);
+      const entries = this.drawList.filter(entry => intersects(entry.bounds, bounds));
+      const saved = { canvas: this.canvas, ctx: this.ctx, camera: this.camera, navigationRasterizing: this.navigationRasterizing };
+      try {
+        this.canvas = surface;this.ctx = ctx;
+        this.camera = { ...camera, x: camera.x + margin, y: camera.y + margin };
+        this.navigationRasterizing = this.viewportActive;
+        ctx.setTransform(renderDpr * camera.zoom, 0, 0, renderDpr * camera.zoom,
+          (camera.x + margin) * renderDpr, (camera.y + margin) * renderDpr);
+        ctx.lineJoin = 'round';ctx.lineCap = 'round';
+        for (const entry of entries) if (isFrame(entry.node)) this.paintNode(entry.node, light, undefined, true);
+        this.paintRoutes(bounds, entries, background, light, true);
+        for (const entry of entries) if (!isFrame(entry.node)) this.paintNode(entry.node, light, undefined, true);
+      } finally { Object.assign(this, saved); }
+      return this.sceneCache = { canvas: surface, camera, width, height, dpr, margin, bounds };
+    }
+
+    paintViewportScene(cache, dpr) {
+      const { x, y, zoom } = this.camera, ratio = zoom / cache.camera.zoom;
+      this.ctx.setTransform(dpr * ratio, 0, 0, dpr * ratio,
+        (x - (cache.camera.x + cache.margin) * ratio) * dpr,
+        (y - (cache.camera.y + cache.margin) * ratio) * dpr);
+      this.ctx.drawImage(cache.canvas, 0, 0, cache.width + cache.margin * 2, cache.height + cache.margin * 2);
+    }
+
     paint() {
       this.ensureGeometry();
       const { width, height, dpr } = this.sizeCanvas(this.canvas);
-      this.width = width;
-      this.height = height;
-      const { x, y, zoom } = this.camera;
-      const ctx = this.ctx;
-      const background = this.graph.settings?.background || BACKGROUND;
-      const light = lightColor(background);
-      const area = cameraBounds(this.camera, width, height, 72);
+      this.width = width;this.height = height;
+      const { x, y, zoom } = this.camera, ctx = this.ctx;
+      const background = this.graph.settings?.background || BACKGROUND, light = lightColor(background);
+      const area = cameraBounds(this.camera, width, height, 160);
       const visible = this.drawList.filter(entry => intersects(entry.bounds, area));
+      // Start image decoding well before a picture approaches the padded cache.
+      const preload = cameraBounds(this.camera, width, height, Math.max(width, height) * 1.25);
+      for (const entry of this.imageEntries) if (intersects(entry.bounds, preload)) this.imageRecord(entry.node);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = background;
-      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = background;ctx.fillRect(0, 0, width, height);
       if (this.graph.settings?.grid !== false) this.paintGrid(ctx, x, y, zoom, light);
       if (this.navigationScene) {
-        const scene = this.navigationScene;
-        const scale = zoom / scene.camera.zoom;
+        const scene = this.navigationScene, scale = zoom / scene.camera.zoom;
         ctx.setTransform(dpr * scale, 0, 0, dpr * scale,
           (x - scene.camera.x * scale) * dpr, (y - scene.camera.y * scale) * dpr);
         ctx.drawImage(scene.canvas, 0, 0);
+      } else if (!this.drag || ['pan', 'pinch'].includes(this.drag.type)) {
+        let cached = this.sceneCache;
+        const ratio = cached ? zoom / cached.camera.zoom : 0;
+        const guard = cameraBounds(this.camera, width, height, 64);
+        const covered = cached && guard.left >= cached.bounds.left && guard.right <= cached.bounds.right &&
+          guard.top >= cached.bounds.top && guard.bottom <= cached.bounds.bottom;
+        if (!(this.viewportActive && covered && cached.dpr === dpr && cached.width === width && cached.height === height && ratio >= .5 && ratio <= 2)) {
+          cached = this.prepareViewportScene(width, height, dpr, background, light);
+        }
+        this.paintViewportScene(cached, dpr);
+      } else {
+        const marquee = this.drag.type === 'marquee' ? this.drag.box : null;
         ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
-        this.paintTextLayer(area, visible, light, background);
-        this.paintControls(light, background);
-        if (this.minimap) this.paintMinimap();
-        return;
+        const paint = entry => this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined, true);
+        for (const entry of visible) if (isFrame(entry.node)) paint(entry);
+        this.paintRoutes(area, visible, background, light, true);
+        for (const entry of visible) if (!isFrame(entry.node)) paint(entry);
       }
-      const cached = this.sceneCache;
-      const ratio = cached ? zoom / cached.camera.zoom : 0;
-      const shiftX = cached ? x - cached.camera.x * ratio : 0;
-      const shiftY = cached ? y - cached.camera.y * ratio : 0;
-      if (this.viewportActive && cached && cached.dpr === dpr && cached.width === width && cached.height === height &&
-        ratio >= .5 && ratio <= 2 && Math.abs(shiftX) < width * .25 && Math.abs(shiftY) < height * .25) {
-        ctx.save();
-        ctx.setTransform(dpr * ratio, 0, 0, dpr * ratio,
-          (x - cached.camera.x * ratio) * dpr, (y - cached.camera.y * ratio) * dpr);
-        ctx.drawImage(cached.canvas, 0, 0, width, height);
-        ctx.restore();
-        ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
-        this.paintTextLayer(area, visible, light, background);
-        if (!this.drag || this.drag.type !== "pan") this.paintControls(light, background);
-        if (this.minimap) this.paintMinimap();
-        return;
-      }
-      const marquee = this.drag?.type === "marquee" ? this.drag.box : null;
       ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, x * dpr, y * dpr);
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      const paint = (entry) => this.paintNode(entry.node, light, marquee ? hitsMarquee(entry, marquee) : undefined, true);
-      for (const entry of visible) if (isFrame(entry.node)) paint(entry);
-      this.paintRoutes(area, visible, background, light, true);
-      for (const entry of visible) if (!isFrame(entry.node)) paint(entry);
-      // Cache geometry only. Visible text is always drawn at the current device
-      // resolution, without rebuilding routes, decoding images, or rewrapping.
-      if (!this.drag || ["pan", "pinch"].includes(this.drag.type)) {
-        const surface = cached?.canvas || document.createElement("canvas");
-        surface.width = this.canvas.width;
-        surface.height = this.canvas.height;
-        surface.getContext("2d").drawImage(this.canvas, 0, 0);
-        this.sceneCache = { canvas: surface, camera: { ...this.camera }, width, height, dpr };
-      }
       this.paintTextLayer(area, visible, light, background);
       if (this.guides) this.paintGuides(light);
       if (this.connection) this.paintConnection(light);
-      if (marquee) this.paintMarquee(marquee, light);
-      else if (!this.drag || this.drag.type !== "pan") this.paintControls(light, background);
+      if (this.drag?.type === 'marquee') this.paintMarquee(this.drag.box, light);
+      else if (!this.drag || this.drag.type !== 'pan') this.paintControls(light, background);
       if (this.minimap) this.paintMinimap();
     }
 
@@ -1544,8 +1561,11 @@
       return cached;
     }
 
-    visibleTextLines(layout, width, height) {
-      const lines = layout.lines.filter(line => line.y + line.size <= height + .1).slice(0, 7);
+    visibleTextLines(layout, width) {
+      // A stale height must never hide a heading. Notes stay compact, while
+      // every line of the actual label is always present.
+      const titleCount = layout.lines.filter(line => line.part === 'title').length;
+      const lines = layout.lines.slice(0, Math.max(7, titleCount));
       if (lines.length && lines.length < layout.lines.length) {
         const last = { ...lines.at(-1) };
         this.ctx.font = last.font;
@@ -1554,6 +1574,36 @@
         lines[lines.length - 1] = last;
       }
       return lines;
+    }
+
+    syncTextBounds() {
+      const grown = new Set();
+      for (const node of this.graph.nodes) {
+        if (['image', 'frame', 'magicframe', 'freedraw'].includes(node.kind) || !(node.label || node.body) ||
+          (node.locked ?? node.source?.locked)) continue;
+        const preferred = window.LGFText.preferredBox(node, this.fontSizes.get(node.id), window.LGFText.baseSize(this.graph));
+        const width = Math.max(node.w, preferred.w);
+        if (width > node.w) { node.w = width; grown.add(node.id); }
+        const bare = node.kind === 'text', inset = bare ? 2 : Math.min(12, node.w * .1);
+        const weight = window.LGFText.weightFor(node, this.fontSizes.get(node.id), window.LGFText.baseSize(this.graph));
+        const layout = this.getTextLayout(node, Math.max(1, node.w - inset * 2), weight);
+        const lines = this.visibleTextLines(layout, Math.max(1, node.w - inset * 2));
+        const needed = Math.ceil((lines.length ? lines.at(-1).y + lines.at(-1).height : 0) + inset * 2);
+        if (needed > node.h) { node.h = needed; grown.add(node.id); }
+      }
+      if (!grown.size) return;
+      // Keep bound arrow ends on the enlarged box, rather than in its text.
+      for (const edge of this.graph.edges) for (const [side, id, otherId] of [
+        ['from', edge.from, edge.to], ['to', edge.to, edge.from]]) {
+        if (!grown.has(id) || !edge.anchors?.[side] || (edge.locked ?? edge.source?.locked)) continue;
+        const node = this.byId.get(id), other = this.byId.get(otherId);
+        if (!other) continue;
+        const end = port(node, center(other));
+        edge.anchors[side] = { x: end.x - node.x, y: end.y - node.y };
+      }
+      if (this.graph.settings?.autoSpace && window.LGFLayout?.repairSpacing) {
+        moveNodes(this.graph, window.LGFLayout.repairSpacing(this.graph, [...grown]), { carryLooseEnds: true });
+      }
     }
 
     paintCardText(node, light) {
@@ -1565,7 +1615,7 @@
       const shownHeight = lines.length ? lines.at(-1).y + lines.at(-1).height : 0;
       const startY = Math.max(6, (node.h - shownHeight) / 2);
       ctx.save();
-      ctx.beginPath();ctx.rect(left, 0, available, node.h);ctx.clip();
+      ctx.beginPath();ctx.rect(left, 0, available, Math.max(node.h, shownHeight + 12));ctx.clip();
       ctx.textBaseline = 'top';ctx.textAlign = 'left';
       for (const line of lines) {
         ctx.font = line.font;
@@ -1619,7 +1669,7 @@
         style.verticalAlign === 'middle' || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
       const startX = align === 'center' ? node.w / 2 : align === 'right' ? node.w - inset : inset;
       ctx.save();
-      ctx.beginPath();ctx.rect(0, 0, node.w, textOnly ? Math.max(node.h, availableHeight + inset * 2) : node.h);ctx.clip();
+      ctx.beginPath();ctx.rect(0, 0, node.w, Math.max(node.h, height + inset * 2));ctx.clip();
       ctx.fillStyle = style.strokeColor || fallbackColor;
       ctx.textBaseline = 'top';ctx.textAlign = align;
       for (const line of lines) {
@@ -1629,8 +1679,7 @@
       ctx.restore();
     }
 
-    paintImage(node) {
-      const ctx = this.ctx;
+    imageRecord(node) {
       const file = this.graph.assets?.[node.assetId];
       const candidate = typeof file === "string" ? file : file?.dataURL;
       const url = typeof candidate === "string" && /^data:image\//i.test(candidate) ? candidate : null;
@@ -1659,7 +1708,12 @@
         this.images.set(node.assetId, cached);
         image.src = url;
       }
-      const original = url ? cached?.image : null;
+      return url ? cached : null;
+    }
+
+    paintImage(node) {
+      const ctx = this.ctx, cached = this.imageRecord(node);
+      const original = cached?.image;
       const image = this.navigationRasterizing && cached?.preview || original;
       if (!original?.complete || !original.naturalWidth) {
         ctx.fillStyle = "#8f8f8f22";
