@@ -7,7 +7,7 @@
   const layout = window.LGFLayout;
   const rootedLayout = window.LGFRootedLayout;
   const attachments = window.LGFAttachments;
-  const defaults = { nodeGap: 32, levelGap: 68, gridSize: 16, snap: true, autoSpace: true };
+  const defaults = { nodeGap: 32, levelGap: 68, baseFontSize: 18, gridSize: 16, snap: true, autoSpace: true };
   const palette = ['#585858', '#747474', '#8b8b8b', '#444444', '#696969', '#929292'];
   const historyLimit = 70;
   const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -528,6 +528,7 @@
     setText('edgeCount', `${graph.edges.length.toLocaleString()} ${graph.edges.length === 1 ? 'connection' : 'connections'}`);
     setValue('nodeGap', graph.settings.nodeGap);
     setValue('levelGap', graph.settings.levelGap);
+    setValue('baseFontSize', graph.settings.baseFontSize);
     if ($('snapToggle')) $('snapToggle').checked = graph.settings.snap;
     if ($('autoSpaceToggle')) $('autoSpaceToggle').checked = graph.settings.autoSpace;
     if ($('undoButton')) $('undoButton').disabled = !past.length;
@@ -1262,7 +1263,7 @@
     const length = label.split('\n').reduce((maximum, line) => Math.max(maximum, line.length), 0);
     const w = Math.max(150, Math.min(320, 45 + length * 7));
     const rows = label.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / Math.max(1, Math.floor((w - 36) / 7)))), 0);
-    return { id: uid(), x: 0, y: 0, label, body: '', w, h: Math.max(46, rows * 17 + 24), kind: 'node', color, ...extra };
+    return { id: uid(), x: 0, y: 0, label, body: '', w, h: Math.max(46, rows * 17 + 24), kind: 'node', color, textLayoutVersion: 1, ...extra };
   }
 
   function revealNewChild(node) {
@@ -1372,22 +1373,33 @@
   }
 
   function applyLayout(settings) {
-    const scope = boxedNodes.size ? boxedNodes : null;
+    const originalScope = boxedNodes.size ? boxedNodes : null;
     const requested = settings ? { ...graph, settings: { ...graph.settings, ...settings } } : graph;
-    const result = planLayout(requested, scope, true, Boolean(settings));
+    const prepared = window.LGFText.prepare(requested, originalScope, uid);
+    const scope = prepared.scope;
+    const result = planLayout(prepared.graph, scope, true, Boolean(settings));
     if (result.blocked) { status('Layout could not be made clear of overlaps; no changes applied'); return; }
-    const { deltas, paths, sizes, spacing } = result;
+    const { deltas, paths, spacing } = result;
+    const sizes = new Map([...prepared.sizes, ...result.sizes]);
     const newPaths = graph.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
     const rebuild = graph.edges.filter(edge => edge.source?.type === 'arrow' && edge.from && edge.to &&
       (!scope || scope.has(edge.from) && scope.has(edge.to)) && editableEdge(edge) && hasEdgeRoute(edge));
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
-    if (!deltas.size && !sizes.size && !spacing && !changedSettings && !rebuild.length && !newPaths) {
+    if (!deltas.size && !sizes.size && !prepared.updates.size && !prepared.additions.length && !spacing && !changedSettings && !rebuild.length && !newPaths) {
       status(scope ? 'The selected boxes are already spaced' : 'No layout changes needed');
       return;
     }
     change(() => {
       if (changedSettings) Object.assign(graph.settings, settings);
       if (spacing) Object.assign(graph.settings, spacing);
+      for (const node of graph.nodes) if (prepared.updates.has(node.id)) Object.assign(node, prepared.updates.get(node.id));
+      for (const edge of graph.edges) if (prepared.edgeUpdates.has(edge.id)) {
+        resetEdgeRoute(edge);
+        Object.assign(edge, prepared.edgeUpdates.get(edge.id));
+      }
+      graph.nodes.push(...prepared.additions);
+      graph.edges.push(...prepared.links);
+      if (scope) boxedNodes = new Set(scope);
       for (const edge of rebuild) resetEdgeRoute(edge);
       installSizes(sizes);
       canvas.moveNodes(deltas, { carryLooseEnds: true });
@@ -1705,7 +1717,7 @@
     graph = { ...incoming, settings: { ...defaults, ...incoming.settings }, assets: incoming.assets || {} };
     lastVisualAssets = [];
     imageQueryNodeId = null;
-    for (const [key, maximum] of [['nodeGap', 1000], ['levelGap', 2000], ['gridSize', 1000]]) {
+    for (const [key, maximum] of [['nodeGap', 1000], ['levelGap', 2000], ['baseFontSize', 32], ['gridSize', 1000]]) {
       const value = Number(graph.settings[key]);
       if (!Number.isFinite(value) || value <= 0 || value > maximum) graph.settings[key] = defaults[key];
     }
@@ -1974,7 +1986,7 @@
   });
   listen('spacingButton', 'click', () => menu('spacingMenu', 'spacingButton'));
   listen('applySpacingButton', 'click', () => {
-    applyLayout({ nodeGap: spacingValue('nodeGap'), levelGap: spacingValue('levelGap') });
+    applyLayout({ nodeGap: spacingValue('nodeGap'), levelGap: spacingValue('levelGap'), baseFontSize: spacingValue('baseFontSize') });
     menu('spacingMenu', 'spacingButton', false);
   });
   listen('repairButton', 'click', () => {

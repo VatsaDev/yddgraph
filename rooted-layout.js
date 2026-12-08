@@ -503,11 +503,12 @@
     const spacing = !keepSpacing && graph.settings?.nodeGap === 39 && graph.settings?.levelGap === 84
       ? { nodeGap: 32, levelGap: 68 } : null;
     const sizes = new Map();
+    const fonts = window.LGFText.fontSizes(graph), base = window.LGFText.baseSize(graph);
     const nodes = graph.nodes.map(node => {
-      if (graph.extras?.source !== 'excalidraw' || !node.source || locked(node)) return node;
+      if (locked(node)) return node;
       let { w, h } = node;
-      if (node.kind === 'text') {
-        ({ w, h } = window.LGFText.preferredBox(node));
+      if (!frame(node) && node.kind !== 'image' && (node.label || node.body)) {
+        ({ w, h } = window.LGFText.preferredBox(node, fonts.get(node.id), base));
       } else if (node.kind === 'image') {
         const scale = Math.min(1,270/w,165/h);
         if (scale < 1-1e-8) { w *= scale; h *= scale; }

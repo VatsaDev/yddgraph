@@ -480,6 +480,7 @@
       }
       if (this.graph !== graph) this.blankTap = null;
       this.graph = graph;
+      this.fontSizes = window.LGFText.fontSizes(graph);      // Existing files keep their geometry until Auto format has sized their      // boxes for the hierarchy. This avoids clipping larger new headings.      for (const node of graph.nodes) if (node.textLayoutVersion !== 1) this.fontSizes.set(node.id, window.LGFText.baseSize(graph));
       this.byId = new Map(graph.nodes.map((node) => [node.id, node]));
       if (this.hoverNodeId != null && !this.byId.has(this.hoverNodeId)) this.clearNodeHover();
       this.geometryDirty = true;
@@ -1530,51 +1531,46 @@
       if (!geometryOnly) this.paintCardText(node, light);
     }
 
-    paintCardText(node, light) {
-      const ctx = this.ctx;
-      const root = node.kind === 'root', branch = node.kind === 'branch';
-      const middle = node.h / 2;
-      const left = Math.min(12, node.w * .15);
-      const available = node.w - left * 2;
-      const size = root ? 16 : 14;
-      const weight = root ? '600 ' : branch ? '550 ' : '400 ';
-      const baseFont = weight + size + 'px system-ui, sans-serif';
-      let layout = this.textLayouts.get(node);
-      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== node.w ||
-        layout?.height !== node.h || layout?.font !== baseFont) {
-        const contentHeight = node.h - Math.min(12, node.h * .15);
-        ctx.font = baseFont;
-        const value = (node.label || 'Untitled') + (node.body ? '\n' + node.body : '');
-        const fitted = window.LGFText.fit(ctx, value, available, contentHeight, { size, lineHeight: 1.24 });
-        const titleFont = weight + fitted.size + 'px system-ui, sans-serif';
-        const noteFont = fitted.size * .78 + 'px system-ui, sans-serif';
-        ctx.font = titleFont;
-        const titles = wrap(ctx, node.label || 'Untitled', available);
-        ctx.font = noteFont;
-        const notes = node.body ? wrap(ctx, node.body, available) : [];
-        layout = { label: node.label, body: node.body, width: node.w, height: node.h, font: baseFont,
-          titles, notes, titleFont, noteFont, lineHeight: fitted.lineHeight,
-          noteLineHeight: fitted.lineHeight * .78, gap: notes.length ? fitted.size * .12 : 0 };
-        this.textLayouts.set(node, layout);
+    getTextLayout(node, width, weight = '') {
+      const base = window.LGFText.baseSize(this.graph);
+      const size = this.fontSizes?.get(node.id) || base;
+      let cached = this.textLayouts.get(node);
+      if (cached?.label !== node.label || cached?.body !== node.body || cached?.width !== width ||
+        cached?.size !== size || cached?.base !== base || cached?.weight !== weight) {
+        cached = { ...window.LGFText.layout(this.ctx, node, width, size, base, weight),
+          label: node.label, body: node.body, width, weight };
+        this.textLayouts.set(node, cached);
       }
-      const { titleFont, noteFont, lineHeight, noteLineHeight, gap } = layout;
+      return cached;
+    }
+
+    visibleTextLines(layout, width, height) {
+      const lines = layout.lines.filter(line => line.y + line.size <= height + .1).slice(0, 7);
+      if (lines.length && lines.length < layout.lines.length) {
+        const last = { ...lines.at(-1) };
+        this.ctx.font = last.font;
+        while (last.text && this.ctx.measureText(last.text + '…').width > width) last.text = last.text.slice(0, -1);
+        last.text += '…';
+        lines[lines.length - 1] = last;
+      }
+      return lines;
+    }
+
+    paintCardText(node, light) {
+      const ctx = this.ctx, left = Math.min(12, node.w * .15), available = Math.max(1, node.w - left * 2);
+      const weight = node.kind === 'root' ? '600 ' : (this.fontSizes?.get(node.id) || 18) > window.LGFText.baseSize(this.graph) ? '550 ' : '';
+      const layout = this.getTextLayout(node, available, weight);
+      const height = Math.max(1, node.h - 12);
+      const lines = this.visibleTextLines(layout, available, height);
+      const shownHeight = lines.length ? lines.at(-1).y + lines.at(-1).height : 0;
+      const startY = Math.max(6, (node.h - shownHeight) / 2);
       ctx.save();
-      ctx.beginPath();
-      ctx.rect(left, 0, available, node.h);
-      ctx.clip();
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "left";
-      ctx.font = titleFont;
-      ctx.fillStyle = light ? "#262626" : "#eeeeee";
-      const titleHeight = layout.titles.length * lineHeight;
-      const textHeight = titleHeight + (layout.notes.length ? gap + layout.notes.length * noteLineHeight : 0);
-      const startY = middle - textHeight / 2;
-      layout.titles.forEach((line, index) => ctx.fillText(line, left, startY + (index + .5) * lineHeight));
-      if (layout.notes.length) {
-        ctx.fillStyle = light ? "#666666" : "#aaaaaa";
-        ctx.font = noteFont;
-        const noteY = startY + titleHeight + gap;
-        layout.notes.forEach((line, index) => ctx.fillText(line, left, noteY + (index + .5) * noteLineHeight));
+      ctx.beginPath();ctx.rect(left, 0, available, node.h);ctx.clip();
+      ctx.textBaseline = 'top';ctx.textAlign = 'left';
+      for (const line of lines) {
+        ctx.font = line.font;
+        ctx.fillStyle = line.part === 'body' ? light ? '#666666' : '#aaaaaa' : light ? '#262626' : '#eeeeee';
+        ctx.fillText(line.text, left, startY + line.y);
       }
       ctx.restore();
     }
@@ -1609,43 +1605,27 @@
     }
 
     paintImportedText(node, fallbackColor) {
-      const ctx = this.ctx;
-      const style = node.textStyle || node.style || {};
-      const size = number(style.fontSize, 18);
-      if (size <= 0) return;
-      const textOnly = node.kind === "text";
-      const align = style.textAlign || (textOnly ? "left" : "center");
-      const lineHeight = number(style.lineHeight, 1.18);
-      const inset = textOnly ? 0 : Math.min(8, node.w * .1);
-      const color = style.strokeColor || fallbackColor;
+      const ctx = this.ctx, style = node.textStyle || node.style || {};
+      if (Number.isFinite(style.fontSize) && style.fontSize <= 0) return;
+      const textOnly = node.kind === 'text';
+      const align = style.textAlign || (textOnly ? 'left' : 'center');
+      const inset = textOnly ? 2 : Math.min(12, node.w * .1);
       const available = Math.max(1, node.w - inset * 2);
-      const availableHeight = Math.max(1, node.h - inset * 2);
-      const font = size + "px Arial, system-ui, sans-serif";
-      ctx.font = font;
-      let layout = this.textLayouts.get(node);
-      if (layout?.label !== node.label || layout?.body !== node.body || layout?.width !== available ||
-        layout?.height !== availableHeight || layout?.font !== font || layout?.lineRatio !== lineHeight) {
-        const value = node.body ? node.label + "\n" + node.body : String(node.label || "");
-        const fitted = window.LGFText.fit(ctx, value, available, availableHeight, { size, lineHeight });
-        layout = { label: node.label, body: node.body, width: available, height: availableHeight,
-          font, lineRatio: lineHeight, ...fitted };
-        this.textLayouts.set(node, layout);
-      }
-      const { lines } = layout;
-      ctx.fillStyle = color;
-      ctx.textBaseline = "top";
-      ctx.textAlign = align;
-      const height = lines.length * layout.lineHeight;
-      const startY = style.verticalAlign === "bottom" ? node.h - height - inset :
-        style.verticalAlign === "middle" || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
-      const startX = align === "center" ? node.w / 2 : align === "right" ? node.w - inset : inset;
+      const availableHeight = Math.max(1, node.h - inset * 2, textOnly ? window.LGFText.baseSize(this.graph) * 1.25 : 0);
+      const layout = this.getTextLayout(node, available);
+      const lines = this.visibleTextLines(layout, available, availableHeight);
+      const height = lines.length ? lines.at(-1).y + lines.at(-1).height : 0;
+      const startY = style.verticalAlign === 'bottom' ? node.h - height - inset :
+        style.verticalAlign === 'middle' || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
+      const startX = align === 'center' ? node.w / 2 : align === 'right' ? node.w - inset : inset;
       ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, node.w, node.h);
-      ctx.clip();
-      ctx.translate(startX, startY);
-      ctx.font = layout.size + 'px Arial, system-ui, sans-serif';
-      lines.forEach((line, index) => ctx.fillText(line, 0, index * layout.lineHeight));
+      ctx.beginPath();ctx.rect(0, 0, node.w, textOnly ? Math.max(node.h, availableHeight + inset * 2) : node.h);ctx.clip();
+      ctx.fillStyle = style.strokeColor || fallbackColor;
+      ctx.textBaseline = 'top';ctx.textAlign = align;
+      for (const line of lines) {
+        ctx.font = line.font;
+        ctx.fillText(line.text, startX, startY + line.y);
+      }
       ctx.restore();
     }
 
