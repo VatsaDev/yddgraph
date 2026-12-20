@@ -5,6 +5,7 @@
   const format = window.LGFFormats;
   const bundles = window.LGFBundles;
   const layout = window.LGFLayout;
+  const radial = window.LGFRadial;
   const rootedLayout = window.LGFRootedLayout;
   const attachments = window.LGFAttachments;
   const defaults = { nodeGap: 32, levelGap: 68, baseFontSize: 18, gridSize: 16, snap: true, autoSpace: true };
@@ -73,6 +74,12 @@
     onChange: moved => {
       const before = preDrag;
       preDrag = null;
+      if (moved) {
+        const node = tree.nodes.get(moved);
+        node.handPlaced = true;
+        delete node.spoke;
+        delete node.autoChild;
+      }
       if (moved && graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [moved]));
       finishChange(before);
     },
@@ -137,9 +144,14 @@
     status('Redid last change');
   }
 
-  function finishChange(before, message) {
+  function finishChange(before, message, retry) {
     refresh();
     canvas.ensureGeometry();
+    if (canvas.checkedGeometry.conflicts.length && retry) {
+      retry();
+      refresh();
+      canvas.ensureGeometry();
+    }
     const conflicts = canvas.checkedGeometry.conflicts;
     if (conflicts.length) {
       if (before) restore(before);
@@ -1217,7 +1229,9 @@
     const label = input.value.trim();
     input.remove();
     if (cancel || node.label === label || !tree.nodes.has(node.id)) return;
-    change(() => { node.label = label; growLabel(node); });
+    const before = snapshot();
+    node.label = label;
+    finishChange(before, undefined, growLabel(node));
   }
 
   function closeContextMenu() {
@@ -1286,6 +1300,14 @@
     return { id: uid(), x: 0, y: 0, label, body: '', w, h: Math.max(46, rows * 17 + 24), kind: 'node', color, textLayoutVersion: 1, ...extra };
   }
 
+  function matchParent(node, parent) {
+    if (parent?.kind !== 'text' || node.kind !== 'node') return;
+    node.kind = 'text';
+    node.style = { strokeColor: parent.style?.strokeColor || node.color, textAlign: 'left' };
+    const base = window.LGFText.baseSize(graph);
+    Object.assign(node, window.LGFText.preferredBox(node, base, base));
+  }
+
   function revealNewChild(node) {
     const rect = canvas.nodeScreenRect(node.id);
     if (!rect) return;
@@ -1303,17 +1325,20 @@
 
   function addNode(parent = null, position = null, extra = {}, asset = null) {
     const node = makeNode(extra.label || 'New node', extra.color || parent?.color || palette[0], extra);
+    let edge, placements;
     if (parent) {
       canvas.ensureGeometry();
-      if (parent.kind === 'text' && !extra.kind) {
-        node.kind = 'text';
-        node.style = { strokeColor: parent.style?.strokeColor || node.color, textAlign: 'left' };
-        const base = window.LGFText.baseSize(graph);
-        Object.assign(node, window.LGFText.preferredBox(node, base, base));
+      matchParent(node, parent);
+      edge = { id: uid(), from: parent.id, to: node.id, kind: 'tree', label: '', color: node.color };
+      const routes = canvas.checkedGeometry.routes;
+      placements = radial.arrange({ ...graph, nodes: [...graph.nodes, node], edges: [...graph.edges, edge] },
+        { fresh: new Set([node.id]), routes });
+      if (!placements.has(node.id)) {
+        const spot = layout.planInsertion(graph, parent.id, [node], [], routes);
+        node.autoChild = true;
+        node.x += spot.x;
+        node.y += spot.y;
       }
-      const spot = layout.planInsertion(graph, parent.id, [node], [], canvas.checkedGeometry.routes);
-      node.x += spot.x;
-      node.y += spot.y;
     } else {
       const spot = position || worldCenter();
       node.x = snapped(spot.x - (position ? 0 : node.w / 2));
@@ -1323,7 +1348,8 @@
       graph.nodes.push(node);
       if (asset) graph.assets = { ...graph.assets, [node.assetId]: asset };
       if (parent) {
-        graph.edges.push({ id: uid(), from: parent.id, to: node.id, kind: 'tree', label: '', color: node.color });
+        graph.edges.push(edge);
+        radial.apply(graph, placements);
         collapsed.delete(parent.id);
         outlineFolded.delete(parent.id);
       }
@@ -1370,6 +1396,12 @@
     }, kind === 'node' ? 'Node deleted' : 'Connection deleted');
   }
 
+  function shiftedGraph(input, deltas) {
+    const trial = { ...input, nodes: input.nodes.map(node => ({ ...node })), edges: structuredClone(input.edges) };
+    window.LGFCanvas.moveNodes(trial, deltas, { carryLooseEnds: true });
+    return trial;
+  }
+
   function prepareLayout(input, scope) {
     const prepared = window.LGFText.prepare(input, scope, uid);
     const projected = prepared.graph;
@@ -1377,18 +1409,51 @@
     for (const node of projected.nodes) {
       if (!prepared.sizes.has(node.id) || !source.has(node.id)) continue;
       const old = source.get(node.id);
-      node.x += (old.w - node.w) / 2;
-      node.y += (old.h - node.h) / 2;
+      const anchor = radial.tip(old) ? old.spoke : null;
+      node.x += (old.w - node.w) * (anchor?.x ?? .5);
+      node.y += (old.h - node.h) * (anchor?.y ?? .5);
     }
-    const deltas = layout.formatNodes(projected, prepared.scope);
-    return { ...prepared, deltas };
+    const tighten = !scope && projected.extras?.source === 'excalidraw' && !(projected.extras.drawingLayout >= 2);
+    const tree = tighten ? rootedLayout.spacingTree(projected) : projected;
+    const settled = layout.formatNodes(tree, prepared.scope);
+    if (scope || !(projected.extras?.drawingLayout >= 3)) {
+      const deltas = tighten ? layout.tightenBranches(tree, settled) : settled;
+      const trial = shiftedGraph(tree, deltas);
+      const plan = window.LGFCanvas.plan(trial);
+      const placements = radial.arrange(trial, { scope: prepared.scope, routes: plan.routes });
+      if (placements.size) {
+        radial.apply(trial, placements);
+        if (window.LGFCanvas.plan(trial, undefined, plan.hints).conflicts.length) placements.clear();
+      }
+      if (placements.size || tighten && !plan.conflicts.length) {
+        if (placements.size) {
+          projected.nodes = projected.nodes.map(node => {
+            const pos = placements.get(node.id);
+            if (!pos) return node;
+            deltas.set(node.id, { x: pos.x - node.x, y: pos.y - node.y });
+            return pos.spoke ? { ...node, spoke: pos.spoke } : node;
+          });
+        }
+        if (!scope && projected.extras?.source === 'excalidraw') {
+          projected.extras = { ...projected.extras, drawingLayout: 3 };
+        }
+        return { ...prepared, deltas };
+      }
+    }
+    return { ...prepared, deltas: settled };
   }
 
   function applyLayout(settings) {
     const scope = boxedNodes.size ? boxedNodes : null;
     const original = scope ? graph : rootedLayout.restoreDrawing(graph);
-    const requested = settings ? { ...original, settings: { ...original.settings, ...settings } } : original;
+    let requested = settings ? { ...original, settings: { ...original.settings, ...settings } } : original;
+    if (!scope && settings && original.extras?.source === 'excalidraw') {
+      const scale = Math.max(defaults.baseFontSize, settings.baseFontSize) /
+        Math.max(defaults.baseFontSize, window.LGFText.baseSize(original));
+      if (scale !== 1) requested = shiftedGraph(requested, layout.scaleSpacing(original, scale));
+    }
     const prepared = prepareLayout(requested, scope);
+    const refit = !scope && (original !== graph || prepared.graph.extras !== graph.extras);
     const { deltas, sizes, updates, additions } = prepared;
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
     if (original === graph && !deltas.size && !sizes.size && !updates.size && !additions.length && !changedSettings) {
@@ -1403,7 +1468,7 @@
       canvas.moveNodes(deltas, { carryLooseEnds: true });
     }, scope ? 'Formatted selection' : settings ? 'Updated spacing' :
       original !== graph ? 'Restored Excalidraw positions and checked all paths' : 'Formatted graph and checked all paths');
-    if (applied && !scope && original !== graph) canvas.fit();
+    if (applied && refit) canvas.fit();
   }
 
   function autoFix() {
@@ -1525,6 +1590,7 @@
     for (const item of items) {
       const branchParent = nodes[item.parent];
       const node = makeNode(item.label, branchParent?.color || parent?.color || palette[rootCount++ % palette.length]);
+      matchParent(node, branchParent || parent);
       nodes.push(node);
       if (branchParent) edges.push({ id: uid(), from: branchParent.id, to: node.id, kind: 'tree', label: '', color: node.color });
     }
@@ -1538,6 +1604,7 @@
         node.y += translation.y;
       }
     }
+    canvas.ensureGeometry();
     const added = change(() => {
       graph.nodes = graph.nodes.concat(nodes);
       graph.edges = graph.edges.concat(edges);
@@ -1552,7 +1619,9 @@
         const value = sourceNode[field];
         sourceNode[field] = `${value.slice(0, start)}${value.slice(end)}`.trim() || (field === 'label' ? 'List' : '');
       }
-      if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, nodes.map(node => node.id)));
+      const fresh = new Set(nodes.map(node => node.id));
+      radial.apply(graph, radial.arrange(graph, { fresh, routes: canvas.checkedGeometry.routes }));
+      if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, fresh));
       boxedNodes.clear();
       selection = { id: nodes[0].id, kind: 'node' };
     }, `Created ${nodes.length.toLocaleString()} ${nodes.length === 1 ? 'node' : 'nodes'}`);
@@ -1872,26 +1941,22 @@
     const { target, before, property, value, after } = editing;
     editing = null;
     if (target[property] === value) return;
-    after?.(target);
-    finishChange(before);
+    finishChange(before, undefined, after?.(target));
   }
 
   function growLabel(node) {
     if (node.kind === 'text') {
       const base = window.LGFText.baseSize(graph);
-      const box = window.LGFText.preferredBox(node, canvas.fontSizes.get(node.id) || base, base);
-      node.x += (node.w - box.w) / 2;
-      node.y += (node.h - box.h) / 2;
-      Object.assign(node, box);
-      if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [node.id]));
-      return;
+      radial.resize(node, window.LGFText.preferredBox(node, canvas.fontSizes.get(node.id) || base, base));
+    } else {
+      if (node.source) return;
+      const size = makeNode(node.label, node.color);
+      if (size.w <= node.w && size.h <= node.h) return;
+      radial.resize(node, { w: Math.max(node.w, size.w), h: Math.max(node.h, size.h) });
     }
-    if (node.source) return;
-    const size = makeNode(node.label, node.color);
-    if (size.w <= node.w && size.h <= node.h) return;
-    node.w = Math.max(node.w, size.w);
-    node.h = Math.max(node.h, size.h);
+    const retry = radial.refit(graph, node, canvas.checkedGeometry?.routes);
     if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [node.id]));
+    return retry;
   }
 
   function spacingValue(id) {
@@ -1901,6 +1966,9 @@
 
   function duplicateNode(node) {
     const copy = { ...clone(node), id: uid(), x: node.x + 32, y: node.y + node.h + 32 };
+    delete copy.spoke;
+    delete copy.handPlaced;
+    delete copy.autoChild;
     const added = change(() => {
       graph.nodes.push(copy);
       if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [copy.id]));
@@ -2070,6 +2138,7 @@
       delete edge.startAnchor;
       delete edge.endAnchor;
       delete edge.layoutPath;
+      delete edge.manualRoute;
     }, 'Connection route reset');
   });
   listen('nodeKind', 'change', event => {

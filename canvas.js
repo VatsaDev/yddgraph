@@ -117,9 +117,9 @@
     const a = from ? center(from) : edge.points?.[0] || edge.freeFrom;
     const b = to ? center(to) : edge.points?.at(-1) || edge.freeTo;
     if (!a || !b) return null;
-    const via = edge.points?.slice(1, -1) || edge.waypoints || [];
+    const via = window.LGFRoutes.manualPath(edge) ? window.LGFRoutes.bends(edge) : [];
     const points = [from ? port(from, via[0] || b) : a, ...via, to ? port(to, via.at(-1) || a) : b];
-    const rounded = edge.source?.elbowed ? 0 : .42;
+    const rounded = edge.source?.elbowed || edge.style?.elbowed ? 0 : .42;
     return { points, curve: false, rounded, pieces: window.LGFPaths.pieces(edge, points, false, rounded),
       bounds: pointBounds(points), path: null };
   }
@@ -266,6 +266,10 @@
 
   class LGFCanvas {
     static moveNodes = moveNodes;
+
+    static plan(graph, entries = graph.nodes.map(node => ({ node, bounds: nodeBounds(node) })), hints) {
+      return window.LGFRoutes.routeGraph(graph.edges, entries, hints);
+    }
 
     constructor(canvas, callbacks = {}) {
       this.canvas = canvas;
@@ -475,8 +479,8 @@
         }
       }
       if (!this.checkedGeometry) {
-        const entries = this.hidden.size ? this.graph.nodes.map(node => ({ node, bounds: nodeBounds(node) })) : this.nodesWithBounds;
-        this.checkedGeometry = window.LGFRoutes.routeGraph(this.graph.edges, entries);
+        this.checkedGeometry = LGFCanvas.plan(this.graph, this.hidden.size ? undefined : this.nodesWithBounds, this.routeHints);
+        this.routeHints = this.checkedGeometry.hints;
         this.callbacks?.onGeometry?.();
       }
       this.routes = this.checkedGeometry.routes.filter(({ edge }) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to));
@@ -1124,6 +1128,7 @@
       const { edge, grip, side } = drag;
       if (grip.offset) point = { x: point.x + grip.offset.x, y: point.y + grip.offset.y };
       delete edge.layoutPath;
+      if (!side) edge.manualRoute = true;
       if (grip.routePoints && !drag.materialized) {
         edge.points = grip.routePoints.map(({ x, y }) => ({ x, y }));
         delete edge.waypoints;
@@ -1280,7 +1285,7 @@
       const desired = Math.min(512, Math.max(256, Math.min(width, height) * .65));
       const budget = 16_000_000 / (dpr * dpr);
       const allowed = (Math.sqrt((width - height) ** 2 + 4 * budget) - width - height) / 4;
-      const margin = Math.max(96, Math.min(desired, allowed));
+      const margin = Math.floor(Math.max(96, Math.min(desired, allowed)) * dpr) / dpr;
       const renderWidth = width + margin * 2, renderHeight = height + margin * 2;
       const renderDpr = Math.min(dpr, Math.sqrt(16_000_000 / (renderWidth * renderHeight)));
       const surface = this.sceneCache?.canvas || document.createElement('canvas');
@@ -1303,11 +1308,17 @@
         this.paintRoutes(bounds, entries, background, light, true);
         for (const entry of entries) if (!isFrame(entry.node)) this.paintNode(entry.node, light, undefined, true);
       } finally { Object.assign(this, saved); }
-      return this.sceneCache = { canvas: surface, camera, width, height, dpr, margin, bounds };
+      return this.sceneCache = { canvas: surface, camera, width, height, dpr, renderDpr, margin, bounds };
     }
 
     paintViewportScene(cache, dpr) {
       const { x, y, zoom } = this.camera, ratio = zoom / cache.camera.zoom;
+      if (cache.renderDpr === dpr && ratio === 1 && x === cache.camera.x && y === cache.camera.y) {
+        const offset = -Math.round(cache.margin * dpr);
+        this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+        this.ctx.drawImage(cache.canvas, offset, offset);
+        return;
+      }
       this.ctx.setTransform(dpr * ratio, 0, 0, dpr * ratio,
         (x - (cache.camera.x + cache.margin) * ratio) * dpr,
         (y - (cache.camera.y + cache.margin) * ratio) * dpr);
@@ -1465,13 +1476,21 @@
           (node.locked ?? node.source?.locked)) continue;
         const preferred = window.LGFText.preferredBox(node, this.fontSizes.get(node.id), window.LGFText.baseSize(this.graph));
         const width = Math.max(node.w, preferred.w);
-        if (width > node.w) { node.w = width; grown.add(node.id); }
+        if (width > node.w) {
+          if (node.spoke) window.LGFRadial.resize(node, { w: width, h: node.h });
+          else node.w = width;
+          grown.add(node.id);
+        }
         const bare = node.kind === 'text', inset = bare ? 2 : Math.min(12, node.w * .1);
         const weight = window.LGFText.weightFor(node, this.fontSizes.get(node.id), window.LGFText.baseSize(this.graph));
         const layout = this.getTextLayout(node, Math.max(1, node.w - inset * 2), weight);
         const lines = layout.lines;
         const needed = Math.ceil((lines.length ? lines.at(-1).y + lines.at(-1).height : 0) + inset * 2);
-        if (needed > node.h) { node.h = needed; grown.add(node.id); }
+        if (needed > node.h) {
+          if (node.spoke) window.LGFRadial.resize(node, { w: node.w, h: needed });
+          else node.h = needed;
+          grown.add(node.id);
+        }
       }
       if (!grown.size) return;
       if (this.graph.settings?.autoSpace && window.LGFLayout?.repairSpacing) {
@@ -1655,7 +1674,7 @@
       const normalColor = light ? "#a6a6a6" : "#888888";
       const color = selected ? light ? ACCENT : LIGHT_ACCENT : style.strokeColor || edge.color || normalColor;
       const lineWidth = selected ? Math.min(5, 1.7 / zoom) :
-        Math.max(Math.min(12, .36 / zoom), Math.min(1.6, number(style.strokeWidth, 1.15)));
+        Math.max(Math.min(12, .38 / zoom), Math.min(1.5, number(style.strokeWidth, edge.inferred ? 1.5 : 1.15)));
       const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) * .8 : .76;
       if (!alpha || blank(color)) return;
       let path = route.path;
@@ -1843,6 +1862,5 @@
     }
   }
 
-  LGFCanvas.moveNodes = moveNodes;
   window.LGFCanvas = LGFCanvas;
 })();

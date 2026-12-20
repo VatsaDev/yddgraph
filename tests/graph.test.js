@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 global.window = global;
-for (const script of ['formats', 'paths', 'routes', 'layout', 'rooted-layout', 'canvas']) require('../' + script + '.js');
+for (const script of ['formats', 'paths', 'routes', 'layout', 'radial', 'rooted-layout', 'canvas']) require('../' + script + '.js');
 
 const box = (id, x, y, w = 130, h = 30) => ({ id, x, y, w, h, kind: 'text', label: id });
 const edge = (from, to, options) => ({ id: from + '-' + to, kind: 'tree', from, to, ...options });
@@ -88,4 +88,209 @@ test('Recover only untouched continuation text once, and retain authored bends a
   more.label = 'Changed';
   assert.equal(LGFRootedLayout.restoreDrawing(graph).nodes.length, 3);
   assert.equal(graph.nodes[0].x, 750);
+});
+
+test('Imported detours yield to a direct connection without erasing source or hand edits', () => {
+  const points = [{ x: 140, y: 15 }, { x: 260, y: 220 }, { x: 420, y: 220 }, { x: 590, y: 15 }];
+  const arrow = edge('a', 'b', { points, source: { type: 'arrow', points: points.map(p => [p.x, p.y]) } });
+  const graph = { nodes: [box('a', 0, 0), box('b', 600, 0)], edges: [arrow] };
+  const original = structuredClone(graph);
+  const [direct] = check(graph);
+  assert.equal(direct.points.length, 2);
+  assert.equal(direct.rerouted, true);
+  assert.deepEqual(graph, original);
+  for (const override of [{ manualRoute: true }, { locked: true }, { style: { elbowed: true } }]) {
+    const [drawn] = check({ ...graph, edges: [{ ...arrow, ...override }] });
+    assert.deepEqual(drawn.points.slice(1, -1), points.slice(1, -1));
+  }
+  const bend = [{ x: 310, y: -125 }];
+  assert.deepEqual(check({ ...graph, edges: [{ ...arrow, waypoints: bend }] })[0].points.slice(1, -1), bend);
+});
+
+test('The direct route slides along a label before resorting to an arc', () => {
+  const graph = { nodes: [box('a', 0, 0, 80, 40), box('b', 500, 0, 80, 40),
+    box('caption', 260, 24, 45, 85)], edges: [edge('a', 'b')] };
+  const [path] = check(graph);
+  assert.deepEqual(path.pieces.map(p => p.length), [2]);
+  assert.ok(!LGFPaths.intersectsBox(path.points, entries(graph)[2].bounds, 6));
+  const [a, b] = path.points;
+  assert.ok(LGFPaths.intersectsBox([b, { x: b.x + (b.x - a.x) / 12, y: b.y + (b.y - a.y) / 12 }],
+    entries(graph)[1].bounds));
+});
+
+test('A blocked connection uses at most two smooth spans and goes straight once clear', () => {
+  for (const obstacle of [box('art', 230, -40, 100, 120), box('art', 210, -120, 200, 300)]) {
+    const graph = { nodes: [box('a', 0, 0, 80, 40), box('b', 500, 0, 80, 40),
+      { ...obstacle, kind: 'image' }], edges: [edge('a', 'b')] };
+    const [r] = check(graph);
+    assert.ok(r.curve && r.pieces.length <= 2);
+    assert.ok(r.pieces.every(p => p.length === 4));
+    if (r.pieces.length === 2) {
+      const [p, mid, q] = r.points.slice(2, 5);
+      const u = { x: mid.x - p.x, y: mid.y - p.y }, v = { x: q.x - mid.x, y: q.y - mid.y };
+      assert.ok(Math.abs(u.x * v.y - u.y * v.x) < 1e-6);
+      assert.ok(u.x * v.x + u.y * v.y > 0);
+    }
+    const before = LGFCanvas.plan(graph);
+    assert.ok(before.hints.size);
+    const again = LGFCanvas.plan(graph, undefined, before.hints);
+    assert.deepEqual(again.routes[0].pieces, r.pieces);
+    graph.nodes[2].y = 280;
+    const open = LGFCanvas.plan(graph, undefined, again.hints);
+    assert.deepEqual(open.conflicts, []);
+    assert.equal(open.routes[0].points.length, 2);
+    assert.deepEqual(open.routes[0].pieces, check(graph)[0].pieces);
+  }
+});
+
+test('Routing hints never override an intervening new obstacle', () => {
+  const graph = { nodes: [box('a', 0, 0, 80, 40), box('b', 500, 0, 80, 40),
+    box('art', 230, -40, 100, 120)], edges: [edge('a', 'b')] };
+  const before = LGFCanvas.plan(graph);
+  const [a, b, c, d] = before.routes[0].points;
+  const y = (a.y + 3 * b.y + 3 * c.y + d.y) / 8;
+  graph.nodes[2].y = y < 0 ? y - 20 : y - 100;
+  const after = LGFCanvas.plan(graph, undefined, before.hints);
+  assert.deepEqual(after.conflicts, []);
+  assert.notDeepEqual(after.routes[0].pieces, before.routes[0].pieces);
+  assert.deepEqual(after.routes[0].pieces, check(graph)[0].pieces);
+});
+
+test('Tightening translates a branch as a unit and keeps a safe gap to an unrelated image', () => {
+  const a = box('a', 0, 0), b = box('b', 1300, 0), c = box('c', 1510, 0);
+  const image = { ...box('img', 880, 0, 170, 80), kind: 'image' };
+  const g = { nodes: [a, b, c, image], edges: [edge('a','b'), edge('b','c')] };
+  const move = () => LGFLayout.tightenBranches(g, LGFLayout.formatNodes(g));
+  assert.equal(LGFLayout.tightenBranches(g, new Map(), new Set(['a','b'])).size, 0);
+  c.locked = true;
+  assert.equal(move().size, 0);
+  delete c.locked;
+  const deltas = move();
+  assert.deepEqual(deltas.get('b'), deltas.get('c'));
+  assert.equal(deltas.size, 2);
+  LGFCanvas.moveNodes(g, deltas);
+  assert.ok(b.x < 1300 && b.x - (image.x + image.w) >= 68);
+  assert.equal(LGFLayout.formatNodes(g).size, 0);
+  check(g);
+});
+
+test('A crowded column becomes a compact ring of straight spokes without changing graph order', () => {
+  const nodes = [box('hub', 0, 0)];
+  const edges = [];
+  for (let i = 0; i < 6; i++) {
+    nodes.push(box('row' + i, 820 + i * 4, 80 * i - 200));
+    edges.push(edge('hub', 'row' + i));
+  }
+  const graph = { nodes, edges };
+  const deltas = LGFLayout.tightenBranches(graph, new Map());
+  LGFCanvas.moveNodes(graph, deltas);
+  const order = edges.map(e => e.id);
+  const radial = LGFRadial.arrange(graph, { routes: check(graph) });
+  LGFRadial.apply(graph, radial);
+  assert.equal(radial.size, 6);
+  assert.equal(nodes[0].x, 0);
+  assert.deepEqual(edges.map(e => e.id), order);
+  const routes = check(graph);
+  assert.ok(routes.every(r => r.points.length === 2));
+  const ends = routes.map(r => r.points[1]);
+  const radii = ends.map(p => Math.hypot(p.x - 65, p.y - 15));
+  assert.ok(Math.max(...radii) - Math.min(...radii) < .01);
+  assert.ok(Math.max(...radii) < 180);
+  const angles = ends.map(p => Math.atan2(p.y - 15, p.x - 65)).sort((a, b) => a - b);
+  for (let i = 1; i < angles.length; i++) assert.ok(Math.abs(angles[i] - angles[i-1] - Math.PI / 3) < .01);
+  assert.equal(LGFRadial.arrange(graph, { routes }).size, 0);
+  assert.equal(LGFLayout.formatNodes(graph).size, 0);
+});
+
+test('Successive additions and a longer name keep short straight connections and a stable parent', () => {
+  const graph = { nodes: [box('root', 0, 0, 150, 46), box('far', -2000, 800)], edges: [], settings: { autoSpace: true } };
+  const anchors = structuredClone(graph.nodes);
+  let routes = [];
+  for (let i = 0; i < 16; i++) {
+    const node = box('item' + i, 0, 0, 150, 48);
+    graph.nodes.push(node);
+    graph.edges.push(edge('root', node.id));
+    const positions = LGFRadial.arrange(graph, { fresh: new Set([node.id]), routes });
+    assert.ok(positions.has(node.id));
+    LGFRadial.apply(graph, positions);
+    routes = check(graph);
+    assert.ok(routes.every(r => r.points.length === 2));
+    assert.deepEqual(graph.nodes.slice(0, 2), anchors);
+    assert.equal(LGFLayout.repairSpacing(graph, [node.id]).size, 0);
+  }
+  const left = graph.nodes.find(n => n.spoke?.x === 1 && n.spoke.y === .5);
+  const tip = LGFRadial.tip(left);
+  LGFRadial.resize(left, { w: 410, h: 48 });
+  assert.deepEqual(LGFRadial.tip(left), tip);
+  const roundTrip = LGFFormats.normalizeGraph(JSON.parse(LGFFormats.serializeGraph(graph)));
+  assert.deepEqual(check(roundTrip).map(r => r.pieces), check(graph).map(r => r.pieces));
+});
+
+test('A local fan leaves locked, hand-positioned, cross-linked and out-of-scope siblings where they are', () => {
+  const hub = box('hub', 0, 0);
+  const fixed = [box('pin', -530, -220), box('dragged', -580, 200), box('link', -670, 0), box('unselected', 0, -540)];
+  fixed[0].locked = true;
+  fixed[1].handPlaced = true;
+  const leaves = Array.from({ length: 5 }, (_, i) => box('leaf' + i, 790, i * 90 - 180));
+  const graph = { nodes: [hub, ...fixed, ...leaves, box('other', -1080, 0)],
+    edges: [...fixed, ...leaves].map(n => edge('hub', n.id)).concat(edge('link', 'other', { kind: 'link' })) };
+  const old = structuredClone(fixed);
+  const scope = new Set(graph.nodes.filter(n => n.id !== 'unselected').map(n => n.id));
+  const positions = LGFRadial.arrange(graph, { scope, routes: check(graph) });
+  assert.equal(positions.size, leaves.length);
+  LGFRadial.apply(graph, positions);
+  assert.deepEqual(fixed, old);
+  check(graph);
+});
+
+test('A ring reserves the actual incoming curve, and a longer label can move to a clear opening', () => {
+  const hub = box('hub', 0, 0), child = box('child', 0, 0, 92);
+  const graph = { nodes: [hub, box('source', -820, 0), box('top', 390, -480), box('bottom', 390, 480)],
+    edges: [edge('source','hub',{ waypoints: [{ x: 65, y: -300 }] }), edge('top','bottom')],
+    settings: { autoSpace: true } };
+  const prior = check(graph);
+  graph.nodes.push(child);
+  graph.edges.push(edge('hub','child'));
+  const positions = LGFRadial.arrange(graph, { fresh: new Set(['child']), routes: prior });
+  assert.ok(positions.has('child'));
+  LGFRadial.apply(graph, positions);
+  const routes = check(graph);
+  assert.equal(routes.at(-1).points.length, 2);
+  assert.ok(child.x > hub.x + hub.w);
+  LGFRadial.resize(child, { w: 380, h: 88 });
+  const blocked = () => routes[1].pieces.some(piece => LGFPaths.intersectsBox(piece, entries(graph).at(-1).bounds, 14));
+  assert.ok(blocked());
+  LGFRadial.refit(graph, child, routes);
+  assert.ok(!blocked());
+  assert.equal(check(graph).at(-1).points.length, 2);
+});
+
+test('A crowded rename keeps its position until the alternate placement is needed', () => {
+  const child = { ...box('child', 220, 0, 90), spoke: { x: 0, y: .5 } };
+  const fixed = [box('hub', 0, 0), { ...box('pin', -152, 0), locked: true }, box('other', 390, 0)];
+  const graph = { nodes: [...fixed, child], edges: [edge('hub', 'child')], settings: { autoSpace: true } };
+  const before = structuredClone(fixed);
+  const routes = check(graph);
+  LGFRadial.resize(child, { w: 380, h: 54 });
+  const resized = structuredClone(child);
+  const retry = LGFRadial.refit(graph, child, routes);
+  assert.deepEqual(child, resized);
+  assert.equal(typeof retry, 'function');
+  retry();
+  assert.deepEqual(fixed, before);
+  assert.equal(LGFRadial.tip(child), null);
+  assert.equal(check(graph)[0].points.length, 2);
+});
+
+test('Font spacing keeps the root and pinned items fixed and restores relative positions', () => {
+  const graph = { nodes: [box('root', 10, 20), box('n', 250, 20, 160, 42), { ...box('pin', 740, 260), locked: true }],
+    edges: [edge('root','n')] };
+  const original = structuredClone(graph);
+  LGFCanvas.moveNodes(graph, LGFLayout.scaleSpacing(graph, 1.5));
+  assert.deepEqual(graph.nodes[0], original.nodes[0]);
+  assert.deepEqual(graph.nodes[2], original.nodes[2]);
+  assert.ok(graph.nodes[1].x > original.nodes[1].x);
+  LGFCanvas.moveNodes(graph, LGFLayout.scaleSpacing(graph, 2/3));
+  assert.deepEqual(graph, original);
+  check(graph);
 });

@@ -78,9 +78,7 @@
     const tree = hierarchy(graph);
     const rowGap = Math.max(12, graph.settings?.nodeGap ?? 44);
     const columnGap = Math.max(24, graph.settings?.levelGap ?? 96);
-    // Upper levels separate whole subtrees and need wider routing corridors.
-    const spread = level => 1 + 4 / ((level + 1) ** 2);
-    const siblingGap = level => rowGap * spread(level);
+    const siblingGap = level => rowGap * (1 + .35 / (level + 1));
     const sizes = new Map();
     const childSpans = new Map();
     const widths = [];
@@ -96,7 +94,7 @@
       sizes.set(id, Math.max(node.h, childHeight));
       widths[level] = Math.max(widths[level] || 0, node.w);
     }
-    for (let level = 1; level < widths.length; level++) columns[level] = columns[level - 1] + widths[level - 1] + columnGap * spread(level - 1);
+    for (let level = 1; level < widths.length; level++) columns[level] = columns[level - 1] + widths[level - 1] + columnGap;
 
     let top = startY;
     const stack = [];
@@ -270,6 +268,8 @@
         }
       }
     }
+    const reach = delta => Math.hypot(node.x + delta.x + node.w / 2 - x, node.y + delta.y + node.h / 2 - y);
+    if (reach(preferred) > reach(candidates[1]) + level) candidates.sort((a,b) => reach(a) - reach(b));
     for (const delta of candidates) {
       const box = translate(nodeRect(node), delta.x, delta.y);
       if (placed.overlaps(box, gap).length) continue;
@@ -445,6 +445,149 @@
     return deltas;
   }
 
+  function travelLimit(a, b, dx, dy, clearance) {
+    const interval = (lo, hi, delta) => {
+      if (!delta) return [-Infinity, Infinity];
+      return delta > 0 ? [lo / delta, hi / delta] : [hi / delta, lo / delta];
+    };
+    const [left, right] = interval(b.x - a.right - clearance, b.right - a.x + clearance, dx);
+    const [top, bottom] = interval(b.y - a.bottom - clearance, b.bottom - a.y + clearance, dy);
+    const start = Math.max(left, top), end = Math.min(right, bottom);
+    if (start > end || end <= 0) return 1;
+    if (start < 0 && (a.x >= b.right && dx >= 0 || a.right <= b.x && dx <= 0 ||
+        a.y >= b.bottom && dy >= 0 || a.bottom <= b.y && dy <= 0)) return 1;
+    return Math.max(0, start);
+  }
+
+  function tightenBranches(graph, settled, scope) {
+    const { nodes, order, parent, children } = hierarchy(graph);
+    const gap = Math.max(12, graph.settings?.nodeGap ?? 32);
+    const level = Math.max(gap, graph.settings?.levelGap ?? 68);
+    const index = spatialIndex(), rects = new Map(), fixed = new Set(), aligned = new Set();
+    const end = new Map();
+    for (const edge of graph.edges) {
+      if (edge.kind !== 'tree' || parent.get(edge.to) !== edge.from || window.LGFRoutes.manualPath(edge)) {
+        fixed.add(edge.from);
+        fixed.add(edge.to);
+      }
+    }
+    for (let i = order.length - 1; i >= 0; i--) {
+      const id = order[i], node = nodes.get(id), delta = settled.get(id);
+      const rect = translate(nodeRect(node), delta?.x || 0, delta?.y || 0);
+      rects.set(id, rect);
+      if (!isFrame(node)) index.add(rect);
+      const kids = children.get(id) || [];
+      end.set(id, kids.length ? end.get(kids.at(-1)) : i + 1);
+      if (isLocked(node) || isFrame(node) || node.frameId || scope && !scope.has(id) || kids.some(c => fixed.has(c))) fixed.add(id);
+      if (kids.length < 3) continue;
+      for (const side of ['x', 'right']) {
+        const row = kids.map(child => rects.get(child)).filter(r => side === 'x' ? r.x > rect.right : r.right < rect.x);
+        row.sort((a,b) => a[side] - b[side]);
+        for (let j = 2; j < row.length; j++) {
+          if (row[j][side] - row[j-2][side] < 6) for (let k = j-2; k <= j; k++) aligned.add(row[k].id);
+        }
+      }
+    }
+    const deltas = new Map(settled);
+    function pull(ids, dx, dy, padding, side, column) {
+      const group = new Set(ids);
+      const shiftX = r => side ? dx + column - r[side] : dx;
+      let scale = 1;
+      for (const id of ids) {
+        const r = rects.get(id), x = shiftX(r);
+        const sweep = { x: r.x + Math.min(0, x), y: r.y + Math.min(0, dy),
+          right: r.right + Math.max(0, x), bottom: r.bottom + Math.max(0, dy) };
+        for (const other of index.overlaps(sweep, { x: padding, y: padding })) {
+          if (group.has(other.id)) continue;
+          scale = Math.min(scale, travelLimit(r, other, x, dy, padding + .05));
+          if (!scale) return;
+        }
+      }
+      if (Math.hypot(dx, dy) * scale < 12) return;
+      for (const id of ids) {
+        const rect = rects.get(id), delta = deltas.get(id);
+        const x = shiftX(rect) * scale, y = dy * scale;
+        index.remove(rect);
+        const moved = translate(rect, x, y);
+        rects.set(id, moved);
+        index.add(moved);
+        deltas.set(id, { x: (delta?.x || 0) + x, y: (delta?.y || 0) + y });
+        if (side) aligned.add(id);
+      }
+    }
+
+    function pullColumn(row, hub, side) {
+      if (row.length < 3) return;
+      const inner = row.map(r => r[side]).sort((a, b) => a - b);
+      const x = side === 'x' ? hub.right - inner[0] : hub.x - inner.at(-1);
+      const y = Math.max(0, hub.y - row.at(-1).bottom) + Math.min(0, hub.bottom - row[0].y);
+      const distance = Math.hypot(x, y);
+      const reserve = level * Math.max(2, Math.min(10, row.length * .44));
+      if (distance <= reserve) return;
+      const amount = (1 - reserve / distance) * .48;
+      pull(row.map(r => r.id), x * amount, y * amount, gap, side, inner[row.length >> 1]);
+    }
+
+    for (const [parentId, kids] of children) {
+      if (kids.length < 3 || scope && !scope.has(parentId)) continue;
+      const hub = rects.get(parentId);
+      const leaves = kids.filter(id => !children.has(id) && !fixed.has(id) && nodes.get(id).kind === 'text')
+        .map(id => rects.get(id)).sort((a, b) => a.y - b.y);
+      for (const side of ['x', 'right']) {
+        let row = [], lo = Infinity, hi = -Infinity;
+        for (const r of leaves) {
+          if (side === 'x' ? r.x <= hub.right : r.right >= hub.x) continue;
+          const last = row.at(-1);
+          if (last && (r.y < last.bottom || r.y - last.bottom > level * 2.2 ||
+              Math.max(hi, r[side]) - Math.min(lo, r[side]) > gap * 6)) {
+            pullColumn(row, hub, side);
+            row = []; lo = Infinity; hi = -Infinity;
+          }
+          row.push(r);
+          lo = Math.min(lo, r[side]); hi = Math.max(hi, r[side]);
+        }
+        pullColumn(row, hub, side);
+      }
+    }
+
+    let budget = order.length * 24;
+    for (let i = order.length - 1; i >= 0; i--) {
+      const id = order[i], parentId = parent.get(id);
+      if (parentId == null || fixed.has(id) || aligned.has(id) || scope && !scope.has(parentId)) continue;
+      const a = rects.get(id), b = rects.get(parentId);
+      const free = Math.hypot(Math.max(a.x - b.right, b.x - a.right, 0), Math.max(a.y - b.bottom, b.y - a.bottom, 0));
+      const reserve = level * Math.max(1.6, Math.min(20, children.get(parentId).length * .52));
+      const step = (free - reserve) * .45;
+      const stop = end.get(id), count = stop - i;
+      if (step < 12 || count > budget) continue;
+      budget -= count;
+      const vx = (b.x + b.right - a.x - a.right) / 2, vy = middleY(b) - middleY(a);
+      const amount = step / Math.hypot(vx, vy);
+      const broad = count >= 10 && free > 10 * level;
+      const trunk = broad && free > 32 * level;
+      const lateral = trunk ? 0 : broad ? .6 : 1;
+      const aspect = trunk ? 2 : 1.5;
+      const dx = vx * amount * (Math.abs(vx) * aspect < Math.abs(vy) ? lateral : 1);
+      const dy = vy * amount * (Math.abs(vy) * aspect < Math.abs(vx) ? lateral : 1);
+      pull(order.slice(i, stop), dx, dy, Math.max(level, count > 1 ? gap * 2.5 : gap + 8));
+    }
+    return deltas;
+  }
+
+  function scaleSpacing(graph, factor) {
+    const { nodes, roots } = hierarchy(graph);
+    const root = nodes.get(roots[0]);
+    const deltas = new Map();
+    if (!root || !(factor > 0) || !Number.isFinite(factor)) return deltas;
+    for (const node of graph.nodes) {
+      if (node === root || isLocked(node) || isFrame(node) || node.frameId) continue;
+      const x = (node.x - root.x + (node.w - root.w) / 2) * (factor - 1);
+      const y = (node.y - root.y + (node.h - root.h) / 2) * (factor - 1);
+      deltas.set(node.id, { x, y });
+    }
+    return deltas;
+  }
+
   function repairSpacing(graph, seeds) {
     return settle(graph, { seeds });
   }
@@ -453,5 +596,6 @@
     return settle(graph, { scope });
   }
 
-  window.LGFLayout = { hierarchy, inferRootEdges, branchPositions, planInsertion, repairSpacing, formatNodes, spatialIndex, settle };
+  window.LGFLayout = { hierarchy, inferRootEdges, branchPositions, planInsertion, repairSpacing, formatNodes,
+    tightenBranches, scaleSpacing, spatialIndex, settle };
 })();

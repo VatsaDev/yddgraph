@@ -31,7 +31,30 @@
     return rounding;
   }
 
-  function options(point, box, toward) {
+  function pointsInto(point, away, box) {
+    if (!box) return true;
+    const dx = point.x - away.x, dy = point.y - away.y;
+    let first = 0, last = 32 / Math.hypot(dx, dy);
+    for (const [offset, speed, lo, hi] of [[point.x, dx, box.left, box.right], [point.y, dy, box.top, box.bottom]]) {
+      if (!speed) {
+        if (offset < lo || offset > hi) return false;
+        continue;
+      }
+      first = Math.max(first, ((speed > 0 ? lo : hi) - offset) / speed);
+      last = Math.min(last, ((speed > 0 ? hi : lo) - offset) / speed);
+    }
+    return last >= first;
+  }
+
+  function facing(box, control, fallback) {
+    if (!box) return fallback;
+    const dx = control.x - box.center.x, dy = control.y - box.center.y;
+    if (!dx && !dy) return fallback;
+    const t = Math.min((box.right - box.left + 20) / (2 * Math.abs(dx)), (box.bottom - box.top + 20) / (2 * Math.abs(dy)));
+    return mix(box.center, control, t);
+  }
+
+  function options(point, box, toward, fine = false) {
     if (!box) return [point];
     const r = pad(box, 10);
     const all = [point];
@@ -44,9 +67,22 @@
     for (const y of [r.top, r.bottom]) {
       for (const x of [box.center.x, limit(toward.x, r.left + 7, r.right - 7),
         r.left + 10, r.right - 10, r.left + (r.right - r.left) * .25, r.right - (r.right - r.left) * .25]) add({ x, y });
+      if (fine && y === (toward.y < box.center.y ? r.top : r.bottom)) {
+        for (const t of [0, .065, .1, .375, .625, .9, .935, 1]) add({ x: r.left + (r.right - r.left) * t, y });
+      }
     }
     const score = p => dist(p, point) * .75 + dist(p, toward);
     return all.sort((a,b) => score(a) - score(b));
+  }
+
+  function manualPath(edge) {
+    if (locked(edge) || edge.waypoints?.length || edge.manualRoute || edge.source?.elbowed || edge.style?.elbowed) return true;
+    if (!edge.points || edge.points.length < 3) return false;
+    return !edge.from || !edge.to || edge.source?.type !== 'arrow' || edge.points.length !== edge.source.points?.length;
+  }
+
+  function bends(edge) {
+    return edge.waypoints?.length ? edge.waypoints : edge.points?.slice(1, -1) || [];
   }
 
   function terminals(edges, byId) {
@@ -56,15 +92,18 @@
       const first = source?.center || edge.points?.[0] || edge.freeFrom;
       const last = target?.center || edge.points?.at(-1) || edge.freeTo;
       if (!first || !last) continue;
-      const waypoints = edge.points?.slice(1, -1) || edge.waypoints || [];
-      const record = { edge, first, last, waypoints, length: dist(first, last) };
+      const manual = manualPath(edge);
+      const hints = bends(edge);
+      const waypoints = manual ? hints : [];
+      const record = { edge, first, last, waypoints, manual, length: dist(first, last) };
       ends.set(edge.id, record);
-      for (const [box, key, toward] of [[source, 'first', waypoints[0] || last], [target, 'last', waypoints.at(-1) || first]]) {
+      const tip = !manual && edge.kind === 'tree' && window.LGFRadial?.tip(target?.node);
+      for (const [box, key, toward] of [[source, 'first', tip || hints[0] || last], [target, 'last', tip || hints.at(-1) || first]]) {
         if (!box) continue;
         if (!groups.has(box)) groups.set(box, []);
         let dx = toward.x - box.center.x, dy = toward.y - box.center.y;
         if (!dx && !dy) dx = key === 'first' ? 1 : -1;
-        groups.get(box).push({ dx, dy, record, key, opposite: key === 'first' ? target : source, bearing: Math.atan2(dy, dx) });
+        groups.get(box).push({ dx, dy, record, key, radial: !!tip, opposite: key === 'first' ? target : source, bearing: Math.atan2(dy, dx) });
       }
     }
     for (const [box, items] of groups) {
@@ -73,17 +112,18 @@
       for (const item of items) {
         let { dx, dy } = item;
         const other = item.opposite;
-        if (other && items.length > 2) {
+        if (!item.radial && other && items.length > 2) {
           const x = dx > 0 ? other.left : other.right;
           if (Math.abs(x - box.center.x) > w / 2 && items.some(peer => peer !== item && peer.opposite &&
               Math.abs((dx > 0 ? peer.opposite.left : peer.opposite.right) - x) < 20)) {
             dx = x - box.center.x; dy = other.center.y - box.center.y;
           }
         }
-        const horizontal = items.length === 1 && Math.abs(dx) > w / 2 + 20 ?
+        const middle = items.length === 1 && !item.radial;
+        const horizontal = middle && Math.abs(dx) > w / 2 + 20 ?
           Math.abs(dx) >= Math.abs(dy) * .35 : Math.abs(dx) * h > Math.abs(dy) * w;
         const t = horizontal ? w / 2 / Math.abs(dx) : h / 2 / Math.abs(dy);
-        const x = items.length === 1 ? w / 2 : w / 2 + dx * t, y = items.length === 1 ? h / 2 : h / 2 + dy * t;
+        const x = middle ? w / 2 : w / 2 + dx * t, y = middle ? h / 2 : h / 2 + dy * t;
         item.p = horizontal ? dx > 0 ? w + y : total - y : dy > 0 ? w + h + w - x : x;
       }
       items.sort((a, b) => a.p - b.p || a.bearing - b.bearing);
@@ -138,18 +178,39 @@
     return pieces;
   }
 
-  function routeGraph(edges, entries, priority = null) {
+  function routeGraph(edges, entries, hints, priority = null) {
     const check = window.LGFPaths;
     const boxes = entries.filter(({ node }) => !ignored.has(node.kind))
       .map(({ node, bounds }) => ({ id: node.id, ...bounds, center: center(bounds), node }));
     const byId = new Map(boxes.map(box => [box.id, box]));
     const records = terminals(edges, byId);
     const index = window.LGFLayout.spatialIndex();
-    const insert = item => index.add({ ...item, x: item.left, y: item.top, id: item });
+    const insert = item => {
+      const rect = { ...item, x: item.left, y: item.top, id: item };
+      index.add(rect);
+      return rect;
+    };
     for (const box of boxes) insert(box);
     const near = (area, gap = 12) => index.overlaps({ ...area, x: area.left, y: area.top }, { x: gap, y: gap });
     const paths = new Map();
+    const occupiedPaths = new Map();
+    function place(path) {
+      paths.set(path.id, path);
+      const segments = path.pieces.map(piece => insert({ ...bounds(piece), piece, owner: path.id }));
+      for (const piece of markers(path.edge, path.points)) {
+        segments.push(insert({ ...bounds(piece), piece, owner: path.id, head: true }));
+      }
+      occupiedPaths.set(path.id, segments);
+    }
+
+    function remove(id) {
+      for (const segment of occupiedPaths.get(id)) index.remove(segment);
+      occupiedPaths.delete(id);
+      paths.delete(id);
+    }
+
     const wireGap = 3.4;
+    const tightGap = 2.2;
     const boxGap = 6;
     function clear(piece, obstacles, gap, head = false) {
       const area = pad(bounds(piece), Math.max(gap, boxGap));
@@ -159,50 +220,151 @@
       }
       return true;
     }
-    function solve(record) {
-      const { edge, first: a, last: b, waypoints } = record;
-      const make = (points, rounded = 0, curve = false) => ({
-        id: edge.id, edge, points, rounded, curve, pieces: check.pieces(edge, points, curve, rounded),
+    function fits(path, obstacles, gap = wireGap) {
+      return path.pieces.every(piece => clear(piece, obstacles, gap)) &&
+        markers(path.edge, path.points).every(piece => clear(piece, obstacles, 2, true));
+    }
+
+    function route(record, points, curve = false) {
+      const { edge, waypoints } = record;
+      const rounded = !curve && !edge.source?.elbowed && !edge.style?.elbowed ? .42 : 0;
+      return { id: edge.id, edge, points, rounded, curve, pieces: check.pieces(edge, points, curve, rounded),
         bounds: bounds(points), from: byId.get(edge.from)?.node, to: byId.get(edge.to)?.node,
-        rerouted: !curve && points.length > 2 && points[1] !== waypoints[0],
-      });
+        rerouted: curve || points.length === 2 && (waypoints.length > 0 || edge.points?.length > 2) };
+    }
+
+    function solve(record, straightOnly = false) {
+      const { edge, first: a, last: b, waypoints, manual } = record;
       const source = byId.get(edge.from), target = byId.get(edge.to);
-      const local = near(bounds([a, ...waypoints, b, ...[source,target].filter(Boolean).flatMap(box =>
-        [{x:box.left,y:box.top},{x:box.right,y:box.bottom}])]), 24);
-      const preferred = make([a, ...waypoints, b], edge.source?.elbowed ? 0 : .42);
-      const headsClear = (points, obstacles) => markers(edge, points).every(piece => clear(piece, obstacles, 2, true));
-      const valid = (path, obstacles, gap) => path.pieces.every(piece => clear(piece, obstacles, gap)) && headsClear(path.points, obstacles);
-      if (valid(preferred, local, wireGap) || locked(edge)) return preferred;
-      if (waypoints.length && clear([a, b], local, wireGap) && headsClear([a,b], local)) return make([a, b]);
-      const starts = options(a, source, b), ends = options(b, target, a);
+      const make = (points, curve) => route(record, points, curve);
+      const area = bounds([a, b, ...waypoints, ...[source, target].filter(Boolean).flatMap(box =>
+        [{ x: box.left, y: box.top }, { x: box.right, y: box.bottom }])]);
+      const local = near(area, 24);
+      if (manual) {
+        const drawn = make([a, ...waypoints, b]);
+        if (locked(edge) || fits(drawn, local)) return drawn;
+      }
+      const valid = (points, obstacles) => clear(points, obstacles, wireGap) &&
+        markers(edge, points).every(piece => clear(piece, obstacles, 2, true));
+      if (valid([a,b], local)) return make([a,b]);
+      const starts = options(a, source, b, straightOnly), ends = options(b, target, a, straightOnly);
       const variants = [];
       for (const p of starts) for (const q of ends) {
         if (p === a && q === b) continue;
-        variants.push({p,q,cost:dist(p,a)+dist(q,b)+dist(p,q)*.3});
+        variants.push({ p, q, cost: dist(p,a) + dist(q,b) + dist(p,q) * .55 });
       }
       variants.sort((u,v) => u.cost-v.cost);
       for (const {p,q} of variants) {
-        if (clear([p,q], local, wireGap) && headsClear([p,q], local)) return make([p,q]);
+        if (valid([p,q], local)) return make([p,q]);
       }
-      const distance = dist(a, b);
-      const dx = (a.y - b.y) / (distance || 1), dy = (b.x - a.x) / (distance || 1);
-      for (const offset of [16, 36, 68, 120, 190, 320]) {
-        if (offset > distance * .6) break;
-        for (const sign of [1, -1]) {
-          const shift = t => ({ x: a.x + (b.x - a.x) * t + dx * offset * sign,
-            y: a.y + (b.y - a.y) * t + dy * offset * sign });
-          const path = make([a, shift(.3), shift(.7), b], 0, true);
-          if (valid(path, near(path.bounds), wireGap)) return path;
+      if (straightOnly) return null;
+      const boxesOnly = local.filter(o => !o.piece), wires = local.filter(o => o.piece);
+      const attempted = new Set();
+      for (const {p,q} of [{p:a,q:b}, ...variants]) {
+        const points = [p,q];
+        if (!clear(points, boxesOnly, wireGap)) continue;
+        const heads = markers(edge, points);
+        if (heads.some(head => !clear(head, boxesOnly, 2, true))) continue;
+        const blockers = new Set();
+        for (const piece of wires) {
+          if (!clear(points, [piece], wireGap) || heads.some(head => !clear(head, [piece], 2, true))) blockers.add(piece.owner);
+          if (blockers.size > 2) break;
+        }
+        if (!blockers.size || blockers.size > 2) continue;
+        const prior = [...blockers].map(id => paths.get(id));
+        if (prior.some(path => records.get(path.id).manual || path.points.length > 2)) continue;
+        const key = JSON.stringify([...blockers]);
+        if (attempted.has(key)) continue;
+        attempted.add(key);
+        const line = make(points);
+        for (const path of prior) remove(path.id);
+        place(line);
+        let success = true;
+        for (const path of prior) {
+          const next = solve(records.get(path.id), true);
+          if (!next) { success = false; break; }
+          place(next);
+        }
+        remove(line.id);
+        if (success) return line;
+        for (const path of prior) {
+          if (paths.has(path.id)) remove(path.id);
+          place(path);
+        }
+        if (attempted.size >= 6) break;
+      }
+      const hint = !manual && hints?.get(edge.id);
+      if (hint && hint.key === endpoints(record)) {
+        const path = make(hint.points, true);
+        const nearby = near(path.bounds);
+        if (fits(path, nearby, tightGap)) return path;
+      }
+      const u = source?.center || a, v = target?.center || b;
+      const d = dist(u,v);
+      if (d < 1e-6 || !Number.isFinite(d)) return make([a,b]);
+      const nx = (u.y - v.y) / d, ny = (v.x - u.x) / d;
+      const control = (t, h) => ({ x: u.x + (v.x - u.x) * t + nx * h, y: u.y + (v.y - u.y) * t + ny * h });
+      const region = near(area, d * .36 + 24);
+      for (let h = Math.min(16, d * .1); h < d * .36; h *= 1.32) {
+        for (const [left, right] of [[1,1], [1,.35], [.35,1], [1,-.6], [.6,-1]]) {
+          for (const sign of [-1,1]) {
+            const c1 = control(1/3, h * left * sign), c2 = control(2/3, h * right * sign);
+            const p = facing(source, c1, a), q = facing(target, c2, b);
+            for (const pair of [[p,q], [a,b], [p,b], [a,q]]) {
+              const points = [pair[0], c1, c2, pair[1]];
+              if (valid(points, region)) return make(points, true);
+            }
+          }
+        }
+      }
+      function smooth(guide) {
+        const start = guide[0], end = guide.at(-1), first = guide[1], last = guide.at(-2);
+        const tryPath = points => {
+          if (points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return;
+          const path = make(points, true);
+          const around = near(path.bounds);
+          if (fits(path, around, tightGap)) return path;
+        };
+        const length = guide.slice(1).reduce((s,p,i)=>s+dist(p,guide[i]),0);
+        if (length > d * 1.6) return;
+        for (const k of [.82,1,1.15,1.35,1.55,1.8]) {
+          const path = tryPath([start, mix(start,first,k), mix(end,last,k), end]);
+          if (path) return path;
+        }
+        for (let j = 1; j < guide.length - 2; j++) {
+          const x = guide[j], y = guide[j+1], mid = mix(x,y,.5);
+          for (const k of [.85,1,1.15,1.35]) {
+            const path = tryPath([start, mix(start,first,k), mix(mid,x,k), mid, mix(mid,y,k), mix(end,last,k), end]);
+            if (path) return path;
+          }
+        }
+        for (let j = 2; j < guide.length - 2; j++) {
+          const m = guide[j], prev = guide[j-1], next = guide[j+1];
+          const solve = (p, w, k) => {
+            const t = dist(p,w) / (dist(p,w) + dist(w,m)), s = 1-t;
+            const v = axis => (w[axis]-s*s*s*p[axis]-3*s*t*t*k[axis]-t*t*t*m[axis])/(3*s*s*t);
+            return { x: v('x'), y: v('y') };
+          };
+          for (const weight of [.5,.25,.75,0,1]) {
+            const dx = (m.x-prev.x)*(1-weight)/dist(prev,m) + (next.x-m.x)*weight/dist(next,m);
+            const dy = (m.y-prev.y)*(1-weight)/dist(prev,m) + (next.y-m.y)*weight/dist(next,m);
+            for (const k of [.35,.5,.2,.65,.1]) {
+              const before = { x: m.x - k*dx*dist(m,start), y: m.y - k*dy*dist(m,start) };
+              const after = { x: m.x + k*dx*dist(m,end), y: m.y + k*dy*dist(m,end) };
+              const path = tryPath([start,solve(start,first,before),before,m,after,solve(end,last,after),end]);
+              if (path) return path;
+            }
+          }
         }
       }
 
-      function detour(margin, gap) {
+      function corridor(margin, gap, inset) {
         const area = pad(bounds([...starts,...ends]), margin);
         const obstacles = near(area);
         const vertices = [...starts, ...ends];
         for (const rect of obstacles) {
           if (rect.piece) continue;
-          const r = pad(rect, gap < 3 ? 6.4 : 13);
+          const r = pad(rect, inset);
           for (const x of [r.left, r.right]) for (const y of [r.top, r.bottom]) {
             if (x >= area.left && x <= area.right && y >= area.top && y <= area.bottom) vertices.push({ x, y });
           }
@@ -223,9 +385,9 @@
           if (goal(here)) {
             const points = [];
             for (let i = here; i >= 0; i = parents[i]) points.unshift(vertices[i]);
-            for (const radius of [.45, .26, .12, .045, 0]) {
-              const path = make(points, radius);
-              if (valid(path, obstacles, gap)) return path;
+            if (points.length > 2) {
+              const path = smooth(points);
+              if (path) return path;
             }
             used[here] = 1;
             continue;
@@ -241,21 +403,84 @@
           }
         }
       }
-      return detour(180, wireGap) || detour(560, wireGap) || detour(1100, 2) || preferred;
+      return corridor(225,wireGap,13) || corridor(680,wireGap,32) || corridor(760,2,9) || make([a,b]);
     }
+    function simplify(path) {
+      const record = records.get(path.id);
+      const line = solve(record, true);
+      if (line) return line;
+      const { points } = path;
+      const a = points[0], b = points.at(-1);
+      const obstacles = near(path.bounds);
+      const chord = route(record, [a, b]);
+      if (fits(chord, obstacles)) return chord;
+      const parts = points.length === 7 ? dist(points[2], points[3]) / (dist(points[2], points[4]) || 1) : 1;
+      const straight = [0, parts / 3, 2 * parts / 3, parts, (1 + 2 * parts) / 3, (2 + parts) / 3, 1];
+      let low = 0, high = 1, best = path;
+      for (let i = 0; i < 6; i++) {
+        const t = (low + high) / 2;
+        const trial = route(record, points.map((p, j) => mix(p, mix(a, b, straight[j]), t)), true);
+        if (fits(trial, obstacles)) { low = t; best = trial; }
+        else high = t;
+      }
+      return best;
+    }
+    function endpoints({ edge, first, last }) {
+      const a = byId.get(edge.from), b = byId.get(edge.to);
+      return JSON.stringify([edge.from, edge.to, first, last, a?.left, a?.top, a?.right, a?.bottom,
+        b?.left, b?.top, b?.right, b?.bottom]);
+    }
+
+    function aimEnds(path) {
+      const { edge } = path, record = records.get(path.id);
+      if (record.manual || !edge.from || !edge.to) return;
+      const source = byId.get(edge.from), target = byId.get(edge.to);
+      if (pointsInto(path.points[0], path.points[1], source) &&
+          pointsInto(path.points.at(-1), path.points.at(-2), target)) return;
+      remove(path.id);
+      for (const [box, i, j] of [[target, path.points.length - 1, path.points.length - 2], [source, 0, 1]]) {
+        const point = path.points[i], away = path.points[j];
+        if (pointsInto(point, away, box)) continue;
+        const ports = [facing(box, away, point), ...options(point, box, away, true)];
+        if (point.x < box.left || point.x > box.right) {
+          ports.splice(1, 0, { x: point.x < box.left ? box.left - 10 : box.right + 10,
+            y: limit(point.y, box.top + 2, box.bottom - 2) });
+        }
+        for (const p of ports) {
+          if (!pointsInto(p, away, box)) continue;
+          const points = path.points.slice();
+          points[i] = p;
+          if (i === 0 && !path.curve && pointsInto(away, point, target) && !pointsInto(away, p, target)) continue;
+          const candidate = route(record, points, path.curve);
+          if (!fits(candidate, near(candidate.bounds))) continue;
+          path = candidate;
+          break;
+        }
+      }
+      place(path);
+    }
+
+    const nextHints = new Map();
     const ordered = [...records.values()].sort((a, b) => Number(!!locked(b.edge)) - Number(!!locked(a.edge)) ||
       Number(!!priority?.has(b.edge.id)) - Number(!!priority?.has(a.edge.id)) || a.length - b.length);
     for (const record of ordered) {
       const path = solve(record);
-      paths.set(record.edge.id, path);
-      for (const piece of path.pieces) insert({ ...bounds(piece), piece });
-      for (const piece of markers(record.edge, path.points)) insert({ ...bounds(piece), piece, head: true });
+      if (path.curve && !record.manual && !priority) {
+        nextHints.set(path.id, { points: path.points, key: endpoints(record) });
+      }
+      place(path);
     }
+    for (const path of [...paths.values()]) {
+      if (!path.curve || records.get(path.id).manual) continue;
+      remove(path.id);
+      place(simplify(path));
+    }
+    for (const path of [...paths.values()]) aimEnds(path);
     const routes = edges.map(e => paths.get(e.id)).filter(Boolean);
     const certified = routes.map(({ id, edge, points, pieces }) => ({ id, pieces: [...pieces, ...markers(edge, points)] }));
     const conflicts = check.audit(certified, boxes, 1.6);
     if (conflicts.length && !priority) {
-      const retry = routeGraph(edges, entries, new Set(conflicts.map(c => c.edge)));
+      const retry = routeGraph(edges, entries, null, new Set(conflicts.map(c => c.edge)));
       if (retry.conflicts.length < conflicts.length) return retry;
     }
     for (const edge of edges) if (!paths.has(edge.id)) conflicts.push({ edge: edge.id, invalid: true });
@@ -265,8 +490,8 @@
       for (const other of occupied.overlaps(rect, { x: .01, y: .01 })) conflicts.push({ box: box.id, other: other.id });
       occupied.add(rect);
     }
-    return { routes, conflicts };
+    return { routes, conflicts, hints: conflicts.length ? new Map() : nextHints };
   }
 
-  window.LGFRoutes = { routeGraph, roundedCorner, cornerAmount, arrowSize, arrowOutline, markers };
+  window.LGFRoutes = { routeGraph, manualPath, bends, roundedCorner, cornerAmount, arrowSize, arrowOutline, markers };
 })();

@@ -12,16 +12,17 @@
   <script src="./attachments.js?v=2" defer></script>
   <script src="./bundle.js" defer></script>
   <script src="./paths.js?v=1" defer></script>
-  <script src="./routes.js?v=9" defer></script>
+  <script src="./routes.js?v=10" defer></script>
   <script src="./text.js?v=3" defer></script>
-  <script src="./canvas.js?v=19" defer></script>
-  <script src="./layout.js?v=8" defer></script>
-  <script src="./rooted-layout.js?v=8" defer></script>
+  <script src="./canvas.js?v=20" defer></script>
+  <script src="./layout.js?v=9" defer></script>
+  <script src="./radial.js?v=1" defer></script>
+  <script src="./rooted-layout.js?v=9" defer></script>
   <script src="./search.js?v=8.1" defer></script>
   <script src="./search-semantic.js?v=10" defer></script>
   <script src="./search-vision.js?v=8" defer></script>
   <script src="./drive.js?v=3" defer></script>
-  <script src="./app.js?v=8.11" defer></script>
+  <script src="./app.js?v=8.12" defer></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -142,7 +143,7 @@
               <button id="insertImageButton" class="menu-item" type="button"><svg class="icon"><use href="#i-image"/></svg>Insert image</button>
               <div class="menu-divider"></div>
               <button id="autoFixButton" class="menu-item" type="button" title="Fix overlaps in the box selection or across the whole graph"><svg class="icon"><use href="#i-fix"/></svg>Auto fix</button>
-              <button id="layoutButton" class="menu-item" type="button" title="Balance spacing while preserving the drawing"><svg class="icon"><use href="#i-layout"/></svg>Auto format</button>
+              <button id="layoutButton" class="menu-item" type="button" title="Space crowded branches in a circle and check the arrows"><svg class="icon"><use href="#i-layout"/></svg>Auto format</button>
               <button id="spacingButton" class="menu-item" type="button" aria-expanded="false" aria-controls="spacingMenu"><svg class="icon"><use href="#i-spacing"/></svg>Spacing<svg class="icon chevron"><use href="#i-chevron"/></svg></button>
               <div id="spacingMenu" class="spacing-menu" hidden>
                 <div class="spacing-fields">
@@ -306,7 +307,7 @@
       <div><dt>Pan the canvas</dt><dd>Two-finger scroll or <kbd>Space</kbd> + drag</dd></div>
       <div><dt>Zoom</dt><dd>Pinch or <kbd>Ctrl</kbd> + mouse wheel</dd></div>
       <div><dt>Select a box</dt><dd>On blank canvas, <kbd>Shift</kbd> + drag or double-tap, hold, and drag</dd></div>
-      <div><dt>Auto fix and Auto format</dt><dd>Select a region to format it locally. Global Auto format recovers original Excalidraw positions on older auto-arranged drawings.</dd></div>
+      <div><dt>Auto fix and Auto format</dt><dd>Auto fix reconnects loose arrows. Auto format spreads crowded siblings around their parent. Drag a box to limit either action to a selection.</dd></div>
       <div><dt>Search the outline</dt><dd><kbd>/</kbd>. Smart includes notes and images. Choose Images to search by what a picture shows.</dd></div>
       <div><dt>Combine search terms</dt><dd><kbd>notes:weather</kbd>, <kbd>branch:Places</kbd>, quotes, <kbd>OR</kbd>, or <kbd>-exclude</kbd>.</dd></div>
       <div><dt>Undo</dt><dd><kbd>Ctrl</kbd> <kbd>Z</kbd></dd></div>

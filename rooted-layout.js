@@ -110,6 +110,14 @@
     return overrides;
   }
 
+  function spacingTree(graph) {
+    const extra = rootOrphans(graph);
+    if (!extra.length) return graph;
+    const joined = { ...graph, edges: [...graph.edges, ...extra] };
+    const directed = directedEdges(joined);
+    return { ...joined, edges: joined.edges.map(edge => directed.get(edge.id) || edge) };
+  }
+
   function restoreDrawing(graph) {
     if (graph.extras?.source !== 'excalidraw' || graph.extras?.drawingLayout ||
         !graph.edges.some(edge => edge.layoutPath)) return graph;
@@ -164,5 +172,5 @@
     return { ...graph, nodes: [...projected.values()], edges, extras: { ...graph.extras, drawingLayout: 1 } };
   }
 
-  window.LGFRootedLayout = { rootOrphans, directedEdges, restoreDrawing };
+  window.LGFRootedLayout = { rootOrphans, directedEdges, spacingTree, restoreDrawing };
 })();
