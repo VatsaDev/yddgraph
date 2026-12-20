@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify graph paths and spacing
+        run: node --test tests/*.test.js
       - uses: actions/configure-pages@v5
       - name: Prepare static files and Google configuration
         env:

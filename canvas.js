@@ -7,8 +7,6 @@
   const MIN = .0001;
   const MAX = 5;
   const DOUBLE_TAP_DELAY = 450;
-  const STRAIGHT_ARROW_LIMIT = 260;
-  const SINGLE_CURVE_LIMIT = 600;
   const ZERO = { x: 0, y: 0 };
   const palette = {
     purple: "#aa9af5", violet: "#aa9af5", blue: "#76adf2", teal: "#6acbb6",
@@ -90,10 +88,6 @@
     return { x: origin.x, y: dy < 0 ? node.y : node.y + node.h, horizontal: false };
   }
 
-  function endpoint(node, anchor, other) {
-    return anchor ? { x: node.x + anchor.x, y: node.y + anchor.y } : port(node, other);
-  }
-
   function cubicPoint([start, a, b, end], t) {
     const sa = mix(start, a, t);
     const ab = mix(a, b, t);
@@ -108,86 +102,26 @@
     return cubicPoint(points.slice(part * 3, part * 3 + 4), progress - part);
   }
 
-  function compoundCurve([start, first, last, end]) {
-    return [start, mix(start, first, .62), mix(start, end, .34),
-      mix(start, end, .5), mix(start, end, .66), mix(end, last, .62), end];
+  function tracePath(path, route) {
+    const { points } = route;
+    path.moveTo(points[0].x, points[0].y);
+    for (const [, a, b, c] of route.pieces) {
+      if (c) path.bezierCurveTo(a.x, a.y, b.x, b.y, c.x, c.y);
+      else if (b) path.quadraticCurveTo(a.x, a.y, b.x, b.y);
+      else path.lineTo(a.x, a.y);
+    }
   }
 
-  function buildRoute(edge, byId, routing) {
-    const from = byId.get(edge.from);
-    const to = byId.get(edge.to);
-    const imported = edge.points?.length > 1;
-    if ((from && from === to) || (!imported && !from && !to && !edge.freeFrom && !edge.freeTo)) return null;
-    const planned = edge.layoutPath;
-    if (Array.isArray(planned?.points) && planned.points.length >= 2 && from && to) {
-      const matches = (node, stamp) => Array.isArray(stamp) &&
-        [node.x, node.y, node.w, node.h, Number(node.style?.angle) || 0]
-          .every((value, index) => Math.abs(value - stamp[index]) < 1e-6);
-      const { points, curve, maxWidth } = planned;
-      if (matches(from, planned.from) && matches(to, planned.to) &&
-          (!curve || (points.length - 1) % 3 === 0) &&
-          points.every(point => Number.isFinite(point?.x) && Number.isFinite(point?.y)) &&
-          !routing?.avoidanceClips(edge, points, curve, 0).length) {
-        return { edge, from, to, points, curve, maxWidth, planned: true, rounded: 0, bounds: pointBounds(points) };
-      }
-    }
-    const first = imported ? edge.points[0] : edge.freeFrom;
-    const last = imported ? edge.points.at(-1) : edge.freeTo;
-    const fromCenter = from ? center(from) : first || last || ZERO;
-    const toCenter = to ? center(to) : last || first || ZERO;
-    const ports = routing?.ports(edge) || {};
-    const start = from ? (ports.fanStart || !edge.anchors?.from ? ports.start : null) || endpoint(from, edge.anchors?.from, toCenter) : first || fromCenter;
-    const end = to ? (ports.fanEnd || !edge.anchors?.to ? ports.end : null) || endpoint(to, edge.anchors?.to, fromCenter) : last || toCenter;
-    let points;
-    let curve = false;
-    let bendMode = null;
-    if (imported) {
-      points = [edge.anchors?.from || ports.fanStart ? start : first,
-        ...edge.points.slice(1, -1), edge.anchors?.to || ports.fanEnd ? end : last];
-    } else if (edge.waypoints?.length) {
-      points = [start, ...edge.waypoints, end];
-    } else {
-      const dx = end.x - start.x;
-      const dy = end.y - start.y;
-      const length = Math.hypot(dx, dy);
-      const shift = clamp(length * .48, 10, 210);
-      if (length < STRAIGHT_ARROW_LIMIT) {
-        bendMode = "straight";
-        points = [start, end];
-      } else if (start.lead && end.lead) {
-        const bow = Math.min(length < SINGLE_CURVE_LIMIT ? 26 : 100, length * .065) * (dx * dy < 0 ? -1 : 1);
-        function handle(point, other) {
-          const control = mix(point, other, .31);
-          control.x -= dy / length * bow;
-          control.y += dx / length * bow;
-          const axis = point.horizontal ? "x" : "y";
-          const sign = Math.sign(point.lead[axis] - point[axis]);
-          if ((control[axis] - point[axis]) * sign < 2) control[axis] = point[axis] + sign * 2;
-          return control;
-        }
-        points = [start, handle(start, end), handle(end, start), end];
-      } else {
-        const sameAxis = start.horizontal === end.horizontal;
-        const bend = sameAxis ? Math.min(shift, Math.max(2, Math.abs(start.horizontal ? dx : dy) * .49)) : shift;
-        const control = (point, other) => {
-          if (point.lead) return {
-            x: point.x + Math.sign(point.lead.x - point.x) * bend,
-            y: point.y + Math.sign(point.lead.y - point.y) * bend,
-          };
-          if (point.horizontal ?? other.horizontal ?? true) return { x: point.x + (Math.sign(other.x - point.x) || 1) * bend, y: point.y };
-          return { x: point.x, y: point.y + (Math.sign(other.y - point.y) || 1) * bend };
-        };
-        points = [start, control(start, end), control(end, start), end];
-      }
-      curve = bendMode !== "straight";
-      if (curve) {
-        bendMode = length < SINGLE_CURVE_LIMIT ? "single" : "compound";
-        if (bendMode === "compound") points = compoundCurve(points);
-      }
-    }
-    const detour = routing?.route(edge, points, curve, bendMode);
-    const path = detour || { points, curve, rounded: bendMode === "straight" ? 0 : undefined };
-    return { edge, from, to, ...path, rerouted: Boolean(detour && detour.points !== points), bounds: pointBounds(path.points) };
+  function previewRoute(edge, byId) {
+    const from = byId.get(edge.from), to = byId.get(edge.to);
+    const a = from ? center(from) : edge.points?.[0] || edge.freeFrom;
+    const b = to ? center(to) : edge.points?.at(-1) || edge.freeTo;
+    if (!a || !b) return null;
+    const via = edge.points?.slice(1, -1) || edge.waypoints || [];
+    const points = [from ? port(from, via[0] || b) : a, ...via, to ? port(to, via.at(-1) || a) : b];
+    const rounded = edge.source?.elbowed ? 0 : .42;
+    return { points, curve: false, rounded, pieces: window.LGFPaths.pieces(edge, points, false, rounded),
+      bounds: pointBounds(points), path: null };
   }
 
   function routeMiddle(points, curve) {
@@ -245,48 +179,13 @@
     }
   }
 
-  function wrap(ctx, text, width, limit = Infinity) {
-    const lines = [];
-    for (const paragraph of String(text || "").split(/\r?\n/)) {
-      if (lines.length >= limit) break;
-      if (ctx.measureText(paragraph).width <= width) {
-        lines.push(paragraph);
-        continue;
-      }
-      let line = "";
-      for (const word of paragraph.split(/\s+/)) {
-        if (lines.length >= limit) break;
-        const candidate = line ? line + " " + word : word;
-        if (line && ctx.measureText(candidate).width > width) {
-          lines.push(line);
-          line = "";
-          if (lines.length >= limit) break;
-        }
-        if (ctx.measureText(word).width <= width) {
-          line = line ? line + " " + word : word;
-          continue;
-        }
-        for (const char of word) {
-          if (line && ctx.measureText(line + char).width > width) {
-            lines.push(line);
-            line = "";
-            if (lines.length >= limit) break;
-          }
-          line += char;
-        }
-      }
-      if (line && lines.length < limit) lines.push(line);
-    }
-    return lines;
-  }
-
   function dash(ctx, style, lineWidth) {
     const width = Math.max(1, lineWidth);
     if (style === "dashed") ctx.setLineDash([width * 5, width * 4]);
     if (style === "dotted") ctx.setLineDash([width, width * 3]);
   }
 
-  function arrow(ctx, kind, point, adjacent, size, color, background, clearance = false) {
+  function arrow(ctx, kind, point, adjacent, size, color, background) {
     if (typeof kind !== "string" || !kind || !adjacent) return;
     ctx.save();
     ctx.translate(point.x, point.y);
@@ -299,33 +198,15 @@
     if (kind.startsWith("circle") || kind === "dot") {
       ctx.arc(-size * .43, 0, size * .45, 0, 2 * Math.PI);
       ctx.fill();
-      if (outlined || clearance) ctx.stroke();
-    } else if (kind.startsWith("diamond")) {
-      ctx.moveTo(0, 0);
-      ctx.lineTo(-size * .6, -size * .36);
-      ctx.lineTo(-size * 1.2, 0);
-      ctx.lineTo(-size * .6, size * .36);
-      ctx.closePath();
-      ctx.fill();
-      if (outlined || clearance) ctx.stroke();
-    } else if (kind === "bar") {
-      ctx.moveTo(0, -size * .5);
-      ctx.lineTo(0, size * .5);
-      ctx.stroke();
-    } else if (kind.startsWith("crowfoot")) {
-      ctx.moveTo(0, -size * .5);
-      ctx.lineTo(-size * .55, 0);
-      ctx.lineTo(0, size * .5);
-      ctx.stroke();
+      if (outlined) ctx.stroke();
     } else {
-      ctx.moveTo(-size, -size * .4);
-      ctx.lineTo(0, 0);
-      ctx.lineTo(-size, size * .4);
-      if (kind.startsWith("triangle")) {
+      const outline = window.LGFRoutes.arrowOutline(kind);
+      for (const [x, y] of outline) ctx.lineTo(x * size, y * size);
+      if (kind.startsWith("diamond") || kind.startsWith("triangle")) {
         ctx.closePath();
         ctx.fill();
       }
-      ctx.stroke();
+      if (!kind.startsWith("diamond") || outlined) ctx.stroke();
     }
     ctx.restore();
   }
@@ -480,9 +361,10 @@
       }
       if (this.graph !== graph) this.blankTap = null;
       this.graph = graph;
-      this.fontSizes = window.LGFText.fontSizes(graph);      // Existing files keep their geometry until Auto format has sized their      // boxes for the hierarchy. This avoids clipping larger new headings.      for (const node of graph.nodes) if (node.textLayoutVersion !== 1) this.fontSizes.set(node.id, window.LGFText.baseSize(graph));
+      this.fontSizes = window.LGFText.fontSizes(graph);
       this.byId = new Map(graph.nodes.map((node) => [node.id, node]));
       this.syncTextBounds();
+      this.checkedGeometry = null;
       if (this.hoverNodeId != null && !this.byId.has(this.hoverNodeId)) this.clearNodeHover();
       this.geometryDirty = true;
       if (viewport && typeof viewport === "object") this.setViewport(viewport);
@@ -592,9 +474,12 @@
           this.edgesByNode.get(id).push(edge);
         }
       }
-      const visibleEdges = this.graph.edges.filter((edge) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to));
-      this.routing = window.LGFRoutes.create(visibleEdges, this.nodesWithBounds);
-      this.routes = visibleEdges.map((edge) => buildRoute(edge, this.byId, this.routing)).filter(Boolean);
+      if (!this.checkedGeometry) {
+        const entries = this.hidden.size ? this.graph.nodes.map(node => ({ node, bounds: nodeBounds(node) })) : this.nodesWithBounds;
+        this.checkedGeometry = window.LGFRoutes.routeGraph(this.graph.edges, entries);
+        this.callbacks?.onGeometry?.();
+      }
+      this.routes = this.checkedGeometry.routes.filter(({ edge }) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to));
       this.routeById = new Map(this.routes.map((route) => [route.edge.id, route]));
       this.drawList = this.nodesWithBounds.slice();
       this.edgeStack = this.routes.slice().sort((a, b) =>
@@ -787,6 +672,7 @@
 
     moveNodes(deltas, options) {
       moveNodes(this.graph, deltas, options);
+      this.checkedGeometry = null;
       this.geometryDirty = true;
       this.draw();
     }
@@ -806,10 +692,9 @@
         shiftRoute(edge.waypoints, startDelta, endDelta, false);
         const route = this.routeById.get(edge.id);
         if (route) {
-          const preview = buildRoute(edge, this.byId);
+          const preview = previewRoute(edge, this.byId);
           if (!preview) continue;
-          const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve, preview.rounded, node.id);
-          Object.assign(route, { ...preview, clips });
+          Object.assign(route, preview);
         }
       }
       this.draw();
@@ -939,14 +824,19 @@
       for (let i = this.edgeStack.length - 1; i >= 0; i--) {
         const route = this.edgeStack[i];
         if (!intersects(route.bounds, area)) continue;
-        if (route.clips?.some((box) => point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom)) continue;
-        const samples = (route.points.length - 1) / 3 * 16;
-        const points = route.curve ? Array.from({ length: samples + 1 }, (_, index) => curvePoint(route.points, index / samples)) : route.points;
-        for (let j = 1; j < points.length; j++) {
-          const offset = distanceToLine(point, points[j - 1], points[j]);
-          if (offset >= distance) continue;
-          nearest = route.edge;
-          distance = offset;
+        for (const piece of route.pieces) {
+          const steps = piece.length === 2 ? 1 : 24;
+          let last = piece[0];
+          for (let j = 1; j <= steps; j++) {
+            const t = j / steps;
+            const next = piece.length === 2 ? piece[1] : piece.length === 4 ? cubicPoint(piece, t) :
+              mix(mix(piece[0], piece[1], t), mix(piece[1], piece[2], t), t);
+            const offset = distanceToLine(point, last, next);
+            last = next;
+            if (offset >= distance) continue;
+            nearest = route.edge;
+            distance = offset;
+          }
         }
       }
       return nearest;
@@ -968,15 +858,21 @@
 
     edgeGrips(route) {
       if (!route) return [];
-      const { points, edge } = route;
+      const { points } = route;
+      const handle = (point, index) => {
+        const arc = route.pieces.find(piece => piece.length === 3 && piece[1] === point);
+        if (!arc) return { point, index };
+        const mid = mix(mix(arc[0],arc[1],.5),mix(arc[1],arc[2],.5),.5);
+        return { point: mid, index, offset: { x: point.x - mid.x, y: point.y - mid.y } };
+      };
       if (route.rerouted) {
         const routePoints = route.curve ? [points[0], routeMiddle(points, true), points.at(-1)] : points;
         const index = Math.max(1, Math.floor(routePoints.length / 2));
         return [{ point: routePoints[0], index: 0, routePoints },
-          { point: routePoints.length > 2 ? routePoints[index] : routeMiddle(routePoints, false), index, routePoints },
+          { ...handle(routePoints.length > 2 ? routePoints[index] : routeMiddle(routePoints, false), index), routePoints },
           { point: routePoints.at(-1), index: routePoints.length - 1, routePoints }];
       }
-      if (edge.points?.length > 2 || edge.waypoints?.length) return points.map((point, index) => ({ point, index }));
+      if (!route.curve && points.length > 2) return points.map(handle);
       return [
         { point: points[0], index: 0 },
         { point: routeMiddle(points, route.curve), index: 1 },
@@ -1045,7 +941,7 @@
         if (this.touches.size === 2) {
           const [first, second] = this.touches.values();
           const middle = mix(first, second, .5);
-          if (this.drag?.changed) this.callbacks.onChange?.();
+          if (this.drag?.changed) this.callbacks.onChange?.(this.drag.node?.id);
           this.cancelConnection();
           this.guides = null;
           this.drag = { type: "pinch", zoom: this.camera.zoom, origin: this.toWorld(middle),
@@ -1175,8 +1071,9 @@
       this.guides = null;
       if (drag.changed) {
         if (drag.type === "edge" && drag.side && !cancelled) this.bindEdge(drag, point);
+        this.checkedGeometry = null;
         this.geometryDirty = true;
-        this.callbacks.onChange?.();
+        this.callbacks.onChange?.(drag.type === "node" ? drag.node.id : null);
       } else if (drag.type === "create" && !drag.moved && !cancelled) {
         const grid = this.gridSize();
         const snapped = this.graph.settings?.snap === false || event.shiftKey ? point : {
@@ -1225,6 +1122,7 @@
 
     moveEdgeGrip(drag, point) {
       const { edge, grip, side } = drag;
+      if (grip.offset) point = { x: point.x + grip.offset.x, y: point.y + grip.offset.y };
       delete edge.layoutPath;
       if (grip.routePoints && !drag.materialized) {
         edge.points = grip.routePoints.map(({ x, y }) => ({ x, y }));
@@ -1245,10 +1143,9 @@
         edge.waypoints[grip.index - 1] = point;
       }
       const route = this.routeById.get(edge.id);
-      const preview = route && buildRoute(edge, this.byId);
+      const preview = route && previewRoute(edge, this.byId);
       if (preview) {
-        const clips = this.routing.avoidanceClips(edge, preview.points, preview.curve, preview.rounded);
-        Object.assign(route, { ...preview, clips });
+        Object.assign(route, preview);
       } else {
         this.geometryDirty = true;
       }
@@ -1561,21 +1458,6 @@
       return cached;
     }
 
-    visibleTextLines(layout, width) {
-      // A stale height must never hide a heading. Notes stay compact, while
-      // every line of the actual label is always present.
-      const titleCount = layout.lines.filter(line => line.part === 'title').length;
-      const lines = layout.lines.slice(0, Math.max(7, titleCount));
-      if (lines.length && lines.length < layout.lines.length) {
-        const last = { ...lines.at(-1) };
-        this.ctx.font = last.font;
-        while (last.text && this.ctx.measureText(last.text + '…').width > width) last.text = last.text.slice(0, -1);
-        last.text += '…';
-        lines[lines.length - 1] = last;
-      }
-      return lines;
-    }
-
     syncTextBounds() {
       const grown = new Set();
       for (const node of this.graph.nodes) {
@@ -1587,20 +1469,11 @@
         const bare = node.kind === 'text', inset = bare ? 2 : Math.min(12, node.w * .1);
         const weight = window.LGFText.weightFor(node, this.fontSizes.get(node.id), window.LGFText.baseSize(this.graph));
         const layout = this.getTextLayout(node, Math.max(1, node.w - inset * 2), weight);
-        const lines = this.visibleTextLines(layout, Math.max(1, node.w - inset * 2));
+        const lines = layout.lines;
         const needed = Math.ceil((lines.length ? lines.at(-1).y + lines.at(-1).height : 0) + inset * 2);
         if (needed > node.h) { node.h = needed; grown.add(node.id); }
       }
       if (!grown.size) return;
-      // Keep bound arrow ends on the enlarged box, rather than in its text.
-      for (const edge of this.graph.edges) for (const [side, id, otherId] of [
-        ['from', edge.from, edge.to], ['to', edge.to, edge.from]]) {
-        if (!grown.has(id) || !edge.anchors?.[side] || (edge.locked ?? edge.source?.locked)) continue;
-        const node = this.byId.get(id), other = this.byId.get(otherId);
-        if (!other) continue;
-        const end = port(node, center(other));
-        edge.anchors[side] = { x: end.x - node.x, y: end.y - node.y };
-      }
       if (this.graph.settings?.autoSpace && window.LGFLayout?.repairSpacing) {
         moveNodes(this.graph, window.LGFLayout.repairSpacing(this.graph, [...grown]), { carryLooseEnds: true });
       }
@@ -1610,17 +1483,18 @@
       const ctx = this.ctx, left = Math.min(12, node.w * .15), available = Math.max(1, node.w - left * 2);
       const weight = node.kind === 'root' ? '600 ' : (this.fontSizes?.get(node.id) || 18) > window.LGFText.baseSize(this.graph) ? '550 ' : '';
       const layout = this.getTextLayout(node, available, weight);
-      const height = Math.max(1, node.h - 12);
-      const lines = this.visibleTextLines(layout, available, height);
+      const lines = layout.lines;
       const shownHeight = lines.length ? lines.at(-1).y + lines.at(-1).height : 0;
       const startY = Math.max(6, (node.h - shownHeight) / 2);
       ctx.save();
       ctx.beginPath();ctx.rect(left, 0, available, Math.max(node.h, shownHeight + 12));ctx.clip();
+      if ('fontKerning' in ctx) ctx.fontKerning = 'normal';
       ctx.textBaseline = 'top';ctx.textAlign = 'left';
       for (const line of lines) {
+        if (this.editingNode === node.id && line.part === 'title') continue;
         ctx.font = line.font;
         ctx.fillStyle = line.part === 'body' ? light ? '#666666' : '#aaaaaa' : light ? '#262626' : '#eeeeee';
-        ctx.fillText(line.text, left, startY + line.y);
+        ctx.fillText(line.text, left + (line.indent || 0), startY + line.y);
       }
       ctx.restore();
     }
@@ -1661,9 +1535,8 @@
       const align = style.textAlign || (textOnly ? 'left' : 'center');
       const inset = textOnly ? 2 : Math.min(12, node.w * .1);
       const available = Math.max(1, node.w - inset * 2);
-      const availableHeight = Math.max(1, node.h - inset * 2, textOnly ? window.LGFText.baseSize(this.graph) * 1.25 : 0);
       const layout = this.getTextLayout(node, available);
-      const lines = this.visibleTextLines(layout, available, availableHeight);
+      const lines = layout.lines;
       const height = lines.length ? lines.at(-1).y + lines.at(-1).height : 0;
       const startY = style.verticalAlign === 'bottom' ? node.h - height - inset :
         style.verticalAlign === 'middle' || !textOnly && !style.verticalAlign ? (node.h - height) / 2 : inset;
@@ -1671,10 +1544,12 @@
       ctx.save();
       ctx.beginPath();ctx.rect(0, 0, node.w, Math.max(node.h, height + inset * 2));ctx.clip();
       ctx.fillStyle = style.strokeColor || fallbackColor;
+      if ('fontKerning' in ctx) ctx.fontKerning = 'normal';
       ctx.textBaseline = 'top';ctx.textAlign = align;
       for (const line of lines) {
+        if (this.editingNode === node.id && line.part === 'title') continue;
         ctx.font = line.font;
-        ctx.fillText(line.text, startX, startY + line.y);
+        ctx.fillText(line.text, startX + (align === 'left' ? line.indent || 0 : 0), startY + line.y);
       }
       ctx.restore();
     }
@@ -1772,60 +1647,26 @@
     }
 
     paintEdge(ctx, route, background, light) {
-      const { edge, points, curve } = route;
+      const { edge, points } = route;
       const zoom = this.camera.zoom;
       const selected = this.selection?.kind === "edge" && this.selection.id === edge.id;
       const style = edge.style || {};
       const imported = Boolean(edge.style || edge.source);
       const normalColor = light ? "#a6a6a6" : "#888888";
       const color = selected ? light ? ACCENT : LIGHT_ACCENT : style.strokeColor || edge.color || normalColor;
-      const desiredWidth = selected ? 1.7 / zoom : Math.max(.55 / zoom, number(style.strokeWidth, 1));
-      const lineWidth = route.planned && route.maxWidth > 0 ? Math.min(desiredWidth, route.maxWidth) : desiredWidth;
-      const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) : .76;
+      const lineWidth = selected ? Math.min(5, 1.7 / zoom) :
+        Math.max(Math.min(12, .36 / zoom), Math.min(1.6, number(style.strokeWidth, 1.15)));
+      const alpha = selected ? 1 : imported ? clamp(number(style.opacity, 100) / 100, 0, 1) * .8 : .76;
       if (!alpha || blank(color)) return;
-      const corner = route.rounded ?? (style.roundness && !edge.source?.elbowed ? .14 : 0);
       let path = route.path;
-      if (!path || route.pathPoints !== points || route.pathCorner !== corner) {
+      if (!path) {
         path = new Path2D();
-        path.moveTo(points[0].x, points[0].y);
-        if (curve) {
-          for (let i = 1; i + 2 < points.length; i += 3) {
-            const [first, last, end] = points.slice(i, i + 3);
-            path.bezierCurveTo(first.x, first.y, last.x, last.y, end.x, end.y);
-          }
-        } else if (corner && points.length > 2) {
-          for (let i = 1; i < points.length - 1; i++) {
-            const amount = window.LGFRoutes.cornerAmount(corner, i);
-            if (!amount) {
-              path.lineTo(points[i].x, points[i].y);
-              continue;
-            }
-            const [before, turn, after] = window.LGFRoutes.roundedCorner(points[i - 1], points[i], points[i + 1], amount);
-            path.lineTo(before.x, before.y);
-            path.quadraticCurveTo(turn.x, turn.y, after.x, after.y);
-          }
-          path.lineTo(points.at(-1).x, points.at(-1).y);
-        } else {
-          for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
-        }
+        tracePath(path, route);
         route.path = path;
-        route.pathPoints = points;
-        route.pathCorner = corner;
       }
-      const arrowLength = Math.hypot(points.at(-1).x - points[0].x, points.at(-1).y - points[0].y);
-      const size = Math.min(Math.max(7.5, lineWidth * 4.8), Math.max(7.5, arrowLength * .32),
-        zoom < .18 ? 2.3 / zoom : Infinity);
+      const size = window.LGFRoutes.arrowSize;
       const start = style.startArrowhead, end = imported ? style.endArrowhead : "arrow";
       ctx.save();
-      if (!route.planned && zoom >= .075) {
-        ctx.globalCompositeOperation = "destination-out";
-        ctx.strokeStyle = "black";
-        ctx.lineWidth = lineWidth + Math.min(6, 1 / zoom);
-        ctx.setLineDash([]);
-        ctx.stroke(path);
-        arrow(ctx, start, points[0], points[1], size, "black", "black", true);
-        arrow(ctx, end, points.at(-1), points.at(-2), size, "black", "black", true);
-      }
       ctx.globalCompositeOperation = "source-over";
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;
@@ -1977,10 +1818,7 @@
         map.strokeStyle = "#ababab";
         map.lineWidth = .65 / scale;
         map.beginPath();
-        for (const { points } of this.routes) {
-          map.moveTo(points[0].x, points[0].y);
-          map.lineTo(points.at(-1).x, points.at(-1).y);
-        }
+        for (const route of this.routes) tracePath(map, route);
         map.stroke();
         for (const node of this.visibleNodes) {
           const color = colorOf(node);
@@ -2005,5 +1843,6 @@
     }
   }
 
+  LGFCanvas.moveNodes = moveNodes;
   window.LGFCanvas = LGFCanvas;
 })();

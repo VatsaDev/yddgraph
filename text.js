@@ -30,13 +30,14 @@
     return lines;
   }
 
-  const MAX_WIDTH = 340, MAX_LINES = 7, LINE_HEIGHT = 1.25;
+  const MAX_WIDTH = 340, MAX_LINES = 7;
+  const boxes = new WeakMap();
   const baseSize = graph => Math.max(12, Math.min(32, Number(graph?.settings?.baseFontSize) || 18));
   const textNode = node => !['image', 'frame', 'magicframe', 'freedraw'].includes(node.kind) && (node.label || node.body);
   const locked = node => node.locked ?? node.source?.locked;
   const weightFor = (node, size, base) => ['node', 'root', 'branch', 'card'].includes(node.kind) && !node.source
     ? node.kind === 'root' ? '600 ' : size > base ? '550 ' : '' : '';
-  let measure, segmenter;
+  let measure, segmenter, graphemes;
   const context = () => measure ||= document.createElement('canvas').getContext('2d');
 
   function sentences(text) {
@@ -58,8 +59,6 @@
   function fontSizes(graph) {
     const base = baseSize(graph);
     const continuations = new Set(graph.nodes.filter(node => node.continuationOf).map(node => node.id));
-    // Only the tree determines hierarchy. Graph cross-links do not promote a
-    // node, and generated text continuations do not count as extra children.
     const tree = window.LGFLayout.hierarchy({ ...graph,
       edges: graph.edges.filter(edge => !edge.textContinuation && !continuations.has(edge.to)) });
     const heights = new Map(), sizes = new Map();
@@ -67,44 +66,120 @@
       const id = tree.order[i], children = tree.children.get(id) || [];
       heights.set(id, Number(children.length > 1) + children.reduce((height, child) => Math.max(height, heights.get(child) || 0), 0));
     }
-    for (const root of tree.roots) sizes.set(root, base + (heights.get(root) || 0) * 4);
+    const steps = new Map();
+    for (const root of tree.roots) {
+      const levels = heights.get(root) || 0;
+      steps.set(root, Math.min(2, base * .8 / Math.max(1, levels)));
+      sizes.set(root, base + levels * steps.get(root));
+    }
     for (const id of tree.order) {
       const children = tree.children.get(id) || [];
-      for (const child of children) sizes.set(child, Math.max(base, sizes.get(id) - (children.length > 1 ? 4 : 0)));
+      const size = sizes.get(id), step = steps.get(id);
+      for (const child of children) {
+        steps.set(child, step);
+        sizes.set(child, Math.max(base, size - (children.length > 1 ? step : 0)));
+      }
+      sizes.set(id, children.length < 2 || continuations.has(id) ? base : Math.round(size * 2) / 2);
     }
-    for (const node of graph.nodes) if (node.continuationOf || (tree.children.get(node.id)?.length || 0) < 2) sizes.set(node.id, base);
     return sizes;
   }
 
-  function layout(ctx, node, width, size, base, weight = '') {
+  const bullet = /^\s*(?:[-*+•]|\d+[.)])\s+/u;
+
+  function splitWord(measure, word, width) {
+    return word.split(/(?<=[-\/_.?&=])(?![-\/_.?&=])/u).flatMap(part => {
+      if (measure(part) <= width) return [part];
+      graphemes ||= typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+      return graphemes ? Array.from(graphemes.segment(part), unit => unit.segment) : [...part];
+    });
+  }
+
+  function balance(measure, paragraph, width) {
+    const natural = measure(paragraph);
+    if (natural <= width) return [{ text: paragraph, indent: 0, width: natural }];
+    const marker = paragraph.match(bullet)?.[0] || '';
+    const first = Math.min(width / 3, measure(paragraph.match(/^\s*/)[0]));
+    const indent = marker ? Math.min(width / 3, measure(marker)) : first;
+    const words = [], space = measure(' ');
+    for (const word of paragraph.trim().split(/\s+/u)) {
+      const parts = measure(word) > width - indent ? splitWord(measure, word, width - indent) : [word];
+      for (const [i, text] of parts.entries()) words.push({ text, width: measure(text), gap: i ? '' : ' ' });
+    }
+    const n = words.length, cost = new Float64Array(n + 1), next = new Uint32Array(n);
+    for (let i = n - 1; i >= 0; i--) {
+      const room = width - (i ? indent : first);
+      let used = 0;
+      cost[i] = Infinity;
+      for (let j = i; j < n && j < i + 256; j++) {
+        const word = words[j];
+        used += word.width + (j > i && word.gap ? space : 0);
+        if (used > room && j > i) break;
+        const last = j === n - 1, slack = Math.max(0, 1 - used / room);
+        const orphan = i && last && i === j && slack > .55;
+        const penalty = last ? 0 : /[.!?,;:]$/u.test(word.text) ? -.08 :
+          /^(a|an|the|with|of|for|to|and|or)$/iu.test(word.text) ? .12 : 0;
+        const score = cost[j + 1] + 1 + slack * slack * (last ? .65 : 1) + penalty +
+          (orphan || marker && !j ? 1 : 0);
+        if (score < cost[i]) { cost[i] = score; next[i] = j + 1; }
+      }
+    }
+    const lines = [];
+    for (let i = 0; i < n;) {
+      const offset = i ? indent : first;
+      let end = Math.max(i + 1, next[i]);
+      const join = () => words.slice(i, end).map((word, index) => (index ? word.gap : '') + word.text).join('');
+      let text = join();
+      while (end > i + 1 && measure(text) > width - offset) { end--; text = join(); }
+      lines.push({ text, indent: offset, width: measure(text) + offset });
+      i = end;
+    }
+    return lines;
+  }
+
+  function layout(ctx, node, width, size, base, weight = '', metrics = new Map()) {
     const lines = [];
     let height = 0;
+    if ('fontKerning' in ctx) ctx.fontKerning = 'normal';
     for (const [part, value, fontSize] of [['title', node.label || '', size], ['body', node.body || '', base]]) {
       if (!value) continue;
       const font = (part === 'title' ? weight : '') + fontSize + 'px Arial, system-ui, sans-serif';
+      const leading = Math.round(fontSize * (fontSize > base ? 1.2 : 1.32));
       ctx.font = font;
-      for (const text of sentenceWrap(ctx, value, Math.max(1, width))) {
-        lines.push({ text, font, size: fontSize, y: height, part, height: fontSize * LINE_HEIGHT });
-        height += fontSize * LINE_HEIGHT;
+      if (!metrics.has(font)) metrics.set(font, new Map());
+      const widths = metrics.get(font);
+      function measure(text) {
+        if (!widths.has(text)) widths.set(text, ctx.measureText(text).width);
+        return widths.get(text);
+      }
+      for (const paragraph of value.split(/\r?\n/)) {
+        if (lines.length && part === 'body' && lines.at(-1).part === 'title' && (size > base || bullet.test(paragraph))) {
+          height += Math.round(base * .28);
+        } else if (lines.length && bullet.test(paragraph)) height += Math.round(base * .12);
+        for (const line of balance(measure, paragraph, Math.max(1, width))) {
+          lines.push({ ...line, font, size: fontSize, y: height, part, height: leading });
+          height += leading;
+        }
       }
     }
     return { lines, height, size, base };
   }
 
   function preferredBox(node, size = 18, base = 18) {
-    const ctx = context(), padding = node.kind === 'text' ? 4 : 24;
-    const value = node.label + (node.body ? '\n' + node.body : '');
     const weight = weightFor(node, size, base);
-    ctx.font = weight + size + 'px Arial, system-ui, sans-serif';
-    const natural = Math.max(1, ...sentences(node.label || '').map(line => ctx.measureText(line).width));
-    let width = value.length < 35 && !node.body ? Math.min(MAX_WIDTH, natural + 2) :
-      Math.min(MAX_WIDTH, Math.max(180, Math.sqrt((node.label.length * size * size + (node.body?.length || 0) * base * base) * .7 * 1.7)));
-    let fitted = layout(ctx, node, width, size, base, weight);
-    while (fitted.lines.length > MAX_LINES && width < MAX_WIDTH) {
-      width = Math.min(MAX_WIDTH, width + 20);
-      fitted = layout(ctx, node, width, size, base, weight);
-    }
-    return { w: Math.ceil(width + padding), h: Math.ceil(Math.max(base * LINE_HEIGHT, fitted.height) + padding) };
+    const cached = boxes.get(node);
+    if (cached && cached.size === size && cached.base === base && cached.weight === weight &&
+      cached.kind === node.kind && cached.label === node.label && cached.body === node.body) return { ...cached.box };
+    const ctx = context(), padding = node.kind === 'text' ? 4 : 24;
+    const length = (node.label?.length || 0) + (node.body?.length || 0);
+    const widthEm = Math.min(41, 20 + Math.max(0, Math.sqrt(length) - 8));
+    const limit = Math.ceil(Math.max(base * widthEm, size * 15));
+    const metrics = new Map();
+    let fitted = layout(ctx, node, limit, size, base, weight, metrics);
+    const width = Math.ceil(fitted.lines.reduce((widest, line) => Math.max(widest, line.width), 0) + 2);
+    if (width !== limit && fitted.lines.length > 1) fitted = layout(ctx, node, width, size, base, weight, metrics);
+    const box = { w: width + padding, h: Math.max(Math.round(base * 1.32), fitted.height) + padding };
+    boxes.set(node, { label: node.label, body: node.body, kind: node.kind, size, base, weight, box });
+    return { ...box };
   }
 
   function splitText(value, base, maxLines = MAX_LINES) {
@@ -113,8 +188,6 @@
     const chunks = [];
     let current = '';
     for (const sentence of sentences(value)) {
-      // Clause/word boundaries also handle informal run-on notes. No content
-      // is discarded, and long URLs remain intact and wrap by character.
       const words = sentence.match(/\S+/g) || [''];
       let fragment = '';
       for (const word of words) {
@@ -147,8 +220,9 @@
     const nodes = graph.nodes.map(node => {
       if (!textNode(node) || locked(node) || scope && !scope.has(node.id)) return node;
       if (node.textLayoutVersion !== 1) updates.set(node.id, { textLayoutVersion: 1 });
+      if (graph.extras?.source === 'excalidraw') return node;
       const size = initialFonts.get(node.id) || base;
-      if (size > base && node.label.length > 42) {
+      if (size > base && node.label?.length > 42) {
         const clause = node.label.slice(18, 42).search(/[,;:]\s/);
         const end = clause >= 0 ? clause + 19 : node.label.lastIndexOf(' ', 42);
         if (end > 0) {
@@ -161,7 +235,7 @@
       const headingLines = sentenceWrap(ctx, node.label, MAX_WIDTH).length;
       ctx.font = base + 'px Arial';
       const baseLines = sentenceWrap(ctx, node.label, MAX_WIDTH).length;
-      const chunks = splitText(node.label + (node.body ? '\n' + node.body : ''), base,
+      const chunks = splitText((node.label || '') + (node.body ? '\n' + node.body : ''), base,
         Math.max(2, MAX_LINES - Math.max(0, headingLines - baseLines)));
       let first = node, previous = node.id;
       if (chunks.length > 1) {
@@ -194,7 +268,9 @@
       const box = preferredBox(node, fonts.get(node.id), base);
       if (box.w === node.w && box.h === node.h) return node;
       sizes.set(node.id, box);
-      return { ...node, ...box };
+      const resized = { ...node, ...box };
+      boxes.set(resized, boxes.get(node));
+      return resized;
     });
     return { graph: projected, updates, additions, links, edgeUpdates, sizes, scope: selected };
   }

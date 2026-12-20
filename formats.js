@@ -761,6 +761,7 @@
           throw new Error(`This file uses LGF version ${parsed.version}. This editor opens version ${VERSION}.`);
         }
         const graph = normalizeGraph(parsed, filename);
+        for (const edge of graph.edges) delete edge.bezierPath;
         graph.assets = await hydrateAssets(graph.assets, attachments);
         return graph;
       }
@@ -776,5 +777,5 @@
     throw new Error('Choose an LGF, Excalidraw, Obsidian Markdown, or DOT file.');
   }
 
-  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, readOutline, planOriginalAttachments });
+  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, readOutline, planOriginalAttachments, absolutePath });
 }(typeof window === 'undefined' ? globalThis : window));

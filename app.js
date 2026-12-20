@@ -70,11 +70,11 @@
     onCreate: position => addNode(null, position),
     onConnect: ({ from, to }) => addConnection(from, to),
     onBeforeChange: () => { preDrag = snapshot(); },
-    onChange: () => {
-      if (preDrag) record(preDrag);
+    onChange: moved => {
+      const before = preDrag;
       preDrag = null;
-      refresh();
-      scheduleSave();
+      if (moved && graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [moved]));
+      finishChange(before);
     },
     onViewport: viewport => {
       const percent = viewport.zoom * 100;
@@ -87,6 +87,7 @@
       hoveredNodeId = id;
       positionHoverChild();
     },
+    onGeometry: () => renderSaveState(),
     onTool: value => setTool(value),
     onContext: openContextMenu,
   });
@@ -95,7 +96,7 @@
   function snapshot() {
     return {
       graph: { ...graph, viewport: canvas.getViewport(), nodes: clone(graph.nodes), edges: clone(graph.edges), settings: { ...graph.settings }, assets: { ...graph.assets } },
-      selection: { ...selection }, boxedNodes: Array.from(boxedNodes), collapsed: Array.from(collapsed), drive: driveFile,
+      selection: { ...selection }, boxedNodes: Array.from(boxedNodes), collapsed: Array.from(collapsed), outlineFolded: [...outlineFolded], drive: driveFile,
     };
   }
 
@@ -116,7 +117,7 @@
     selection = state.selection;
     boxedNodes = new Set(state.boxedNodes || []);
     collapsed = new Set(state.collapsed);
-    outlineFolded = new Set();
+    outlineFolded = new Set(state.outlineFolded);
     canvas.setGraph(graph, { viewport: graph.viewport });
     refresh();
     scheduleSave();
@@ -136,12 +137,27 @@
     status('Redid last change');
   }
 
-  function change(callback, message) {
-    record();
-    callback();
+  function finishChange(before, message) {
     refresh();
+    canvas.ensureGeometry();
+    const conflicts = canvas.checkedGeometry.conflicts;
+    if (conflicts.length) {
+      if (before) restore(before);
+      status('Change cancelled. Could not separate every path and box. Try Auto format or move the nodes farther apart.');
+      return false;
+    }
+    record(before);
+    $('undoButton').disabled = false;
+    $('redoButton').disabled = true;
     scheduleSave();
     if (message) status(message);
+    return true;
+  }
+
+  function change(callback, message) {
+    const before = snapshot();
+    callback();
+    return finishChange(before, message);
   }
 
   function status(message) {
@@ -163,11 +179,15 @@
   let dbPromise;
   function getDb() { return dbPromise ||= database(); }
 
-  function renderSaveState() { setText('graphInfo', driveInfo || localInfo); }
+  function renderSaveState() {
+    const count = canvas.checkedGeometry?.conflicts.length;
+    setText('graphInfo', count ? count + ' unresolved ' + (count === 1 ? 'overlap' : 'overlaps') + ' · Try Auto format' : driveInfo || localInfo);
+  }
 
   async function save() {
     try {
       const db = await getDb();
+      if (preDrag || editing) return;
       captureActiveTab();
       const tx = db.transaction('workspaces', 'readwrite');
       const store = tx.objectStore('workspaces');
@@ -233,7 +253,7 @@
   }
 
   function driveSnapshot() {
-    return copyDriveGraph(graph, canvas.getViewport());
+    return copyDriveGraph(preDrag?.graph || editing?.before.graph || graph, canvas.getViewport());
   }
 
   function copyDriveGraph(source, viewport = source.viewport) {
@@ -1166,8 +1186,8 @@
   function placeInlineEditor({ x, y, zoom }) {
     const { input, node } = inlineEdit;
     const stage = $('stage');
-    const textOnly = node.source && node.kind === 'text';
-    const nativeFont = Number(node.textStyle?.fontSize || node.style?.fontSize) || (node.kind === 'root' ? 16 : 14);
+    const textOnly = node.kind === 'text';
+    const nativeFont = canvas.fontSizes.get(node.id) || window.LGFText.baseSize(graph);
     const fontSize = Math.max(11, Math.min(18, nativeFont * zoom));
     editorMeasure.font = `${fontSize}px system-ui, sans-serif`;
     const measured = editorMeasure.measureText(input.value || input.placeholder).width;
@@ -1284,7 +1304,14 @@
   function addNode(parent = null, position = null, extra = {}, asset = null) {
     const node = makeNode(extra.label || 'New node', extra.color || parent?.color || palette[0], extra);
     if (parent) {
-      const spot = layout.planInsertion(graph, parent.id, [node], []);
+      canvas.ensureGeometry();
+      if (parent.kind === 'text' && !extra.kind) {
+        node.kind = 'text';
+        node.style = { strokeColor: parent.style?.strokeColor || node.color, textAlign: 'left' };
+        const base = window.LGFText.baseSize(graph);
+        Object.assign(node, window.LGFText.preferredBox(node, base, base));
+      }
+      const spot = layout.planInsertion(graph, parent.id, [node], [], canvas.checkedGeometry.routes);
       node.x += spot.x;
       node.y += spot.y;
     } else {
@@ -1292,7 +1319,7 @@
       node.x = snapped(spot.x - (position ? 0 : node.w / 2));
       node.y = snapped(spot.y - (position ? 0 : node.h / 2));
     }
-    change(() => {
+    const added = change(() => {
       graph.nodes.push(node);
       if (asset) graph.assets = { ...graph.assets, [node.assetId]: asset };
       if (parent) {
@@ -1305,6 +1332,7 @@
       selection = { id: node.id, kind: 'node' };
     }, parent ? 'Child added' : 'Node added');
     setTool('select');
+    if (!added) return null;
     if (parent) revealNewChild(node);
     if (node.kind !== 'image') editNode(node.id);
     return node;
@@ -1342,73 +1370,40 @@
     }, kind === 'node' ? 'Node deleted' : 'Connection deleted');
   }
 
-  const hasEdgeRoute = edge => edge.points?.length || edge.waypoints?.length || Object.keys(edge.anchors || {}).length;
-  const editableEdge = edge => !(edge.locked ?? edge.source?.locked);
-
-  function resetEdgeRoute(edge) {
-    if (!edge.from && edge.points?.length) edge.freeFrom = edge.points[0];
-    if (!edge.to && edge.points?.length) edge.freeTo = edge.points.at(-1);
-    delete edge.points;
-    delete edge.waypoints;
-    delete edge.anchors;
-    delete edge.layoutPath;
-  }
-
-  function planLayout(graph, scope, arrange = true, keepSpacing = false) {
-    const plan = !scope && arrange && rootedLayout.plan(graph, { keepSpacing });
-    const managedTree = !scope && arrange && graph.edges.length &&
-      graph.nodes.every(node => !(node.locked ?? node.source?.locked)) &&
-      graph.edges.every(edge => edge.kind === 'tree' && edge.from && edge.to && editableEdge(edge));
-    if (managedTree && !rootedLayout.validate(graph, plan)) return { blocked: true };
-    return plan || { deltas: layout.formatNodes(graph, scope, arrange), paths: new Map(), sizes: new Map() };
-  }
-
-  function installSizes(sizes) {
-    if (!sizes.size) return;
-    for (const node of graph.nodes) if (sizes.has(node.id)) Object.assign(node, sizes.get(node.id));
-  }
-
-  function installPaths(edges, paths) {
-    for (const edge of edges) if (paths.has(edge.id)) edge.layoutPath = paths.get(edge.id);
+  function prepareLayout(input, scope) {
+    const prepared = window.LGFText.prepare(input, scope, uid);
+    const projected = prepared.graph;
+    const source = new Map(input.nodes.map(node => [node.id, node]));
+    for (const node of projected.nodes) {
+      if (!prepared.sizes.has(node.id) || !source.has(node.id)) continue;
+      const old = source.get(node.id);
+      node.x += (old.w - node.w) / 2;
+      node.y += (old.h - node.h) / 2;
+    }
+    const deltas = layout.formatNodes(projected, prepared.scope);
+    return { ...prepared, deltas };
   }
 
   function applyLayout(settings) {
-    const originalScope = boxedNodes.size ? boxedNodes : null;
-    const requested = settings ? { ...graph, settings: { ...graph.settings, ...settings } } : graph;
-    const prepared = window.LGFText.prepare(requested, originalScope, uid);
-    const scope = prepared.scope;
-    const result = planLayout(prepared.graph, scope, true, Boolean(settings));
-    if (result.blocked) { status('Layout could not be made clear of overlaps; no changes applied'); return; }
-    const { deltas, paths, spacing } = result;
-    const sizes = new Map([...prepared.sizes, ...result.sizes]);
-    const newPaths = graph.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
-    const rebuild = graph.edges.filter(edge => edge.source?.type === 'arrow' && edge.from && edge.to &&
-      (!scope || scope.has(edge.from) && scope.has(edge.to)) && editableEdge(edge) && hasEdgeRoute(edge));
+    const scope = boxedNodes.size ? boxedNodes : null;
+    const original = scope ? graph : rootedLayout.restoreDrawing(graph);
+    const requested = settings ? { ...original, settings: { ...original.settings, ...settings } } : original;
+    const prepared = prepareLayout(requested, scope);
+    const { deltas, sizes, updates, additions } = prepared;
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
-    if (!deltas.size && !sizes.size && !prepared.updates.size && !prepared.additions.length && !spacing && !changedSettings && !rebuild.length && !newPaths) {
-      status(scope ? 'The selected boxes are already spaced' : 'No layout changes needed');
+    if (original === graph && !deltas.size && !sizes.size && !updates.size && !additions.length && !changedSettings) {
+      canvas.ensureGeometry();
+      status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Move the surrounding nodes farther apart.' :
+        'Spacing and paths are clear');
       return;
     }
-    change(() => {
-      if (changedSettings) Object.assign(graph.settings, settings);
-      if (spacing) Object.assign(graph.settings, spacing);
-      for (const node of graph.nodes) if (prepared.updates.has(node.id)) Object.assign(node, prepared.updates.get(node.id));
-      for (const edge of graph.edges) if (prepared.edgeUpdates.has(edge.id)) {
-        resetEdgeRoute(edge);
-        Object.assign(edge, prepared.edgeUpdates.get(edge.id));
-      }
-      graph.nodes.push(...prepared.additions);
-      graph.edges.push(...prepared.links);
-      if (scope) boxedNodes = new Set(scope);
-      for (const edge of rebuild) resetEdgeRoute(edge);
-      installSizes(sizes);
+    const applied = change(() => {
+      Object.assign(graph, prepared.graph);
+      if (scope) boxedNodes = new Set(prepared.scope);
       canvas.moveNodes(deltas, { carryLooseEnds: true });
-      installPaths(graph.edges, paths);
-    }, scope ? `Formatted ${scope.size.toLocaleString()} selected ${scope.size === 1 ? 'box' : 'boxes'}` : 'Formatted the graph');
-    if (!scope && deltas.size) {
-      const hidden = wantedHidden();
-      canvas.fit(graph.nodes.filter(node => !hidden.has(node.id)));
-    }
+    }, scope ? 'Formatted selection' : settings ? 'Updated spacing' :
+      original !== graph ? 'Restored Excalidraw positions and checked all paths' : 'Formatted graph and checked all paths');
+    if (applied && !scope && original !== graph) canvas.fit();
   }
 
   function autoFix() {
@@ -1434,37 +1429,20 @@
     if (attached.length) projected.edges = [...projected.edges, ...attached];
     const oriented = !scope && projected.extras?.source === 'excalidraw' ? rootedLayout.directedEdges(projected) : new Map();
     if (oriented.size) projected.edges = projected.edges.map(edge => oriented.get(edge.id) || edge);
-    const withinScope = edge => (edge.from || edge.to) && (!scope ||
-      (!edge.from || scope.has(edge.from)) && (!edge.to || scope.has(edge.to)));
-    const arrange = projected.edges.some(edge => edge.kind === 'tree' && edge.from && edge.to && withinScope(edge));
-    const result = planLayout(projected, scope, arrange);
-    if (result.blocked) { status('Layout could not be made clear of overlaps; no changes applied'); return; }
-    const { deltas, paths, sizes, spacing } = result;
-    const newPaths = projected.edges.some(edge => paths.has(edge.id) && !edge.layoutPath);
-    const rebuild = new Set(projected.edges.filter(edge => withinScope(edge) && editableEdge(edge) && hasEdgeRoute(edge)).map(edge => edge.id));
-    if (!repaired.size && !redundant.size && !deltas.size && !sizes.size && !spacing && !rebuild.size && !inferred.size && !attached.length &&
-        !oriented.size && !newPaths) {
-      status(scope ? 'No fixes needed in the selection' : 'No graph fixes needed');
+    const deltas = layout.formatNodes(projected, scope);
+    if (!repaired.size && !redundant.size && !deltas.size && !inferred.size && !attached.length && !oriented.size) {
+      canvas.ensureGeometry();
+      status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Try Auto format.' : 'No graph fixes needed');
       return;
     }
     change(() => {
       graph.edges = projected.edges;
-      if (spacing) Object.assign(graph.settings, spacing);
       if (selection.kind === 'edge' && redundant.has(selection.id)) selection = { kind: 'node', id: null };
-      for (const edge of graph.edges) {
-        if (rebuild.has(edge.id)) resetEdgeRoute(edge);
-      }
-      installSizes(sizes);
       canvas.moveNodes(deltas, { carryLooseEnds: true });
-      installPaths(graph.edges, paths);
-    }, `Auto fix ${scope ? 'selection' : 'graph'} · ${deltas.size.toLocaleString()} boxes moved · ${rebuild.size.toLocaleString()} routes rebuilt` +
-      (repaired.size ? ` · ${repaired.size.toLocaleString()} arrows reattached` : '') +
-      (attached.length ? ` · ${attached.length.toLocaleString()} groups attached from the original layout` : '') +
-      (redundant.size ? ` · ${redundant.size.toLocaleString()} loops or duplicates removed` : ''));
-    if (!scope && deltas.size) {
-      const hidden = wantedHidden();
-      canvas.fit(graph.nodes.filter(node => !hidden.has(node.id)));
-    }
+    }, 'Checked all paths' +
+      (repaired.size ? ' · ' + repaired.size + ' arrows reattached' : '') +
+      (attached.length ? ' · ' + attached.length + ' groups connected' : '') +
+      (redundant.size ? ' · ' + redundant.size + ' duplicates removed' : ''));
   }
 
   const bulletPattern = /^(\s*)(?:[-*+]|\d+[.)])\s+(\S.*)$/;
@@ -1560,7 +1538,7 @@
         node.y += translation.y;
       }
     }
-    change(() => {
+    const added = change(() => {
       graph.nodes = graph.nodes.concat(nodes);
       graph.edges = graph.edges.concat(edges);
       if (parent) {
@@ -1578,6 +1556,7 @@
       boxedNodes.clear();
       selection = { id: nodes[0].id, kind: 'node' };
     }, `Created ${nodes.length.toLocaleString()} ${nodes.length === 1 ? 'node' : 'nodes'}`);
+    if (!added) return;
     $('generateDialog').close();
     canvas.fit(parent ? [parent, ...nodes] : nodes);
   }
@@ -1757,6 +1736,11 @@
         ? await bundles.readBundle(file, file.name)
         : await format.readGraph(await file.text(), file.name, files.filter(candidate => candidate !== file));
       if (token !== importToken) return;
+      if (incoming.extras?.source === 'excalidraw' && !incoming.format && !incoming.edges.some(edge => edge.layoutPath)) {
+        const prepared = prepareLayout(incoming, null);
+        Object.assign(incoming, prepared.graph);
+        window.LGFCanvas.moveNodes(incoming, prepared.deltas, { carryLooseEnds: true });
+      }
       openTab(incoming);
       scheduleSave();
       const assets = Object.values(graph.assets);
@@ -1809,6 +1793,7 @@
         kind: 'image', label: file.name.replace(/\.[^.]+$/, ''), assetId,
         w: image.naturalWidth * ratio, h: image.naturalHeight * ratio,
       }, { dataURL, mimeType: file.type, reference: file.name });
+      if (!node) return;
       canvas.focus(node.id);
       status('Image inserted');
     } catch {
@@ -1831,7 +1816,14 @@
     finishInlineEdit();
     finishEditing();
     const name = graph.title.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/[. ]+$/, '') || 'graph';
+    if (preDrag) { status('Release the pointer before exporting.'); return; }
+    canvas.ensureGeometry();
+    const { conflicts, routes } = canvas.checkedGeometry;
     const documentGraph = { ...graph, viewport: canvas.getViewport() };
+    if (!conflicts.length) {
+      documentGraph.edges = routes.map(({ edge, pieces }) => ({ ...edge,
+        bezierPath: pieces.map(piece => piece.map(({ x, y }) => [x, y])) }));
+    }
     const images = Object.values(documentGraph.assets).filter(asset => /^data:image\//i.test(asset?.dataURL || '')).length;
     try {
       if (images) {
@@ -1843,6 +1835,7 @@
         download(format.serializeGraph(documentGraph), `${name}.lgf`, 'application/json');
         status(`Exported ${name}.lgf`);
       }
+      if (conflicts.length) status('Exported the source graph without verified paths. Try Auto format to resolve overlaps.');
     } catch (error) {
       status(error.message || 'Could not export this graph.');
     }
@@ -1867,7 +1860,6 @@
       if (id === 'graphTitle') renderGraphTabs();
       if (id === 'nodeBody') $('splitButton').disabled = !findBulletBlock(target.body || target.label || '');
       canvas.draw();
-      scheduleSave();
     });
     listen(id, 'blur', () => { if (editing?.id === id) finishEditing(); });
     if (id !== 'nodeBody') listen(id, 'keydown', event => {
@@ -1880,13 +1872,20 @@
     const { target, before, property, value, after } = editing;
     editing = null;
     if (target[property] === value) return;
-    record(before);
     after?.(target);
-    refresh();
-    scheduleSave();
+    finishChange(before);
   }
 
   function growLabel(node) {
+    if (node.kind === 'text') {
+      const base = window.LGFText.baseSize(graph);
+      const box = window.LGFText.preferredBox(node, canvas.fontSizes.get(node.id) || base, base);
+      node.x += (node.w - box.w) / 2;
+      node.y += (node.h - box.h) / 2;
+      Object.assign(node, box);
+      if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [node.id]));
+      return;
+    }
     if (node.source) return;
     const size = makeNode(node.label, node.color);
     if (size.w <= node.w && size.h <= node.h) return;
@@ -1902,11 +1901,12 @@
 
   function duplicateNode(node) {
     const copy = { ...clone(node), id: uid(), x: node.x + 32, y: node.y + node.h + 32 };
-    change(() => {
+    const added = change(() => {
       graph.nodes.push(copy);
       if (graph.settings.autoSpace) canvas.moveNodes(layout.repairSpacing(graph, [copy.id]));
       selection = { id: copy.id, kind: 'node' };
     }, 'Node duplicated');
+    if (!added) return;
     canvas.focus(copy.id);
     editNode(copy.id);
   }
@@ -1990,7 +1990,7 @@
     menu('spacingMenu', 'spacingButton', false);
   });
   listen('repairButton', 'click', () => {
-    const deltas = boxedNodes.size ? layout.formatNodes(graph, boxedNodes, false) : layout.repairSpacing(graph);
+    const deltas = boxedNodes.size ? layout.formatNodes(graph, boxedNodes) : layout.repairSpacing(graph);
     if (deltas.size) change(() => canvas.moveNodes(deltas), `Repositioned ${deltas.size.toLocaleString()} ${deltas.size === 1 ? 'node' : 'nodes'}`);
     else status('No crowded nodes found');
     menu('spacingMenu', 'spacingButton', false);
