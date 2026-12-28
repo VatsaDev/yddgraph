@@ -156,6 +156,97 @@ test('Routing hints never override an intervening new obstacle', () => {
   assert.deepEqual(after.routes[0].pieces, check(graph)[0].pieces);
 });
 
+function obstructedBranch() {
+  return { nodes: [box('top',0,0,90), box('bottom',0,450,90), box('label',-20,150,132),
+    box('left',-150,155,52), box('remote',850,212)],
+    edges: [edge('top','bottom'), edge('left','label')], settings: { autoSpace: true } };
+}
+
+test('Adding a blocked branch makes a straight, fully checked connection without moving other groups', () => {
+  const graph = obstructedBranch();
+  const start = structuredClone(graph);
+  const before = { ...start, edges: start.edges.slice(1) };
+  const pending = plan(graph);
+  assert.ok(pending.routes[0].curve);
+  const adjustment = LGFCanvas.straighten(graph, pending, before);
+  assert.deepEqual(graph, start);
+  assert.ok(adjustment.deltas.size);
+  assert.ok(!adjustment.deltas.has('top') && !adjustment.deltas.has('remote'));
+  LGFCanvas.moveNodes(graph, adjustment.deltas);
+  const routes = check(graph);
+  for (const r of routes) {
+    assert.deepEqual(r.pieces.map(p => p.length), [2]);
+    assert.ok(!r.misaligned);
+  }
+  assert.deepEqual(routes.map(r => r.points), adjustment.plan.routes.map(r => r.points));
+  assert.equal(LGFCanvas.straighten(graph, plan(graph)), undefined);
+});
+
+test('Boxed straightening can move only the selected obstacle, and an unrelated edit leaves it alone', () => {
+  const graph = obstructedBranch(), before = structuredClone(graph);
+  graph.nodes.at(-1).y += 40;
+  const pending = plan(graph);
+  assert.equal(LGFCanvas.straighten(graph, pending, before), undefined);
+  assert.equal(LGFCanvas.straighten(graph, pending, null, new Set(['remote'])), undefined);
+  const selection = new Set(['label']);
+  const adjustment = LGFCanvas.straighten(graph, pending, null, selection);
+  assert.deepEqual([...adjustment.deltas.keys()], ['label']);
+  LGFCanvas.moveNodes(graph, adjustment.deltas);
+  assert.ok(check(graph).every(r => r.points.length === 2 && !r.misaligned));
+});
+
+test('Automatic spacing protects manual anchors and rejects a failed straightening attempt', () => {
+  for (const attrs of [{ handPlaced: true }, { locked: true }, { source: { locked: true } },
+    { spoke: { x: 0, y: .5 } }, { frameId: 'frame' }]) {
+    const graph = obstructedBranch();
+    Object.assign(graph.nodes[2], attrs);
+    const initial = structuredClone(graph);
+    assert.equal(LGFCanvas.straighten(graph, plan(graph), null, new Set(['label'])), undefined);
+    assert.deepEqual(graph, initial);
+  }
+  const graph = obstructedBranch();
+  graph.edges[1].waypoints = [{ x: -62, y: 128 }];
+  assert.equal(LGFLayout.straighten(graph, { focus: new Set(['top-bottom']), scope: new Set(['label']) }).size, 0);
+});
+
+test('A legacy layout recovers a straight fan after text grew across its spokes', t => {
+  const graph = { nodes: [box('base',-60,-15,120), box('north',9,-482,77), box('tip',-58,-578,53),
+    box('west',-182,-427,190), box('short',5,-128,76), box('side',161,-175,84),
+    box('near',-6,-192,99), box('east',213,-287,87), box('upper',68,-278,94),
+    { ...box('fixed',980,450), handPlaced: true }],
+    edges: [edge('base','north'),edge('north','tip'),edge('base','west'),edge('base','short'),
+      edge('base','side'),edge('side','near'),edge('side','east'),edge('side','upper'),edge('east','fixed')],
+    extras: { source: 'excalidraw' }, settings: { autoSpace: true } };
+  const stored = new Map(graph.nodes.map(n => [n.id, [n.x,n.y,n.w,n.h,0]]));
+  for (const e of graph.edges) e.layoutPath = { from: stored.get(e.from), to: stored.get(e.to) };
+  for (const n of graph.nodes) n.h += 24;
+  const initial = structuredClone(graph);
+  const prior = global.LGFText;
+  global.LGFText = { baseSize: () => 18, preferredBox: n => ({ w: n.w, h: 30 }) };
+  t.after(() => { global.LGFText = prior; });
+  const recovery = LGFRootedLayout.savedSpacing(graph, new Map());
+  const result = LGFRoutes.openGraph(graph.edges, entries(graph), recovery);
+  assert.deepEqual(graph, initial);
+  assert.deepEqual(result.conflicts, []);
+  assert.ok(!result.positions.has('fixed'));
+  for (const n of graph.nodes) Object.assign(n, result.positions.get(n.id));
+  assert.deepEqual(graph.nodes.at(-1), initial.nodes.at(-1));
+  const reopened = check(graph);
+  assert.ok(reopened.every(r => r.points.length === 2 && !r.misaligned));
+  assert.deepEqual(reopened.map(r => r.pieces), result.routes.map(r => r.pieces));
+  graph.settings.autoSpace = false;
+  assert.equal(LGFRootedLayout.savedSpacing(graph), undefined);
+  graph.settings.autoSpace = true;
+  graph.extras.drawingLayout = 3;
+  assert.equal(LGFRootedLayout.savedSpacing(graph), undefined);
+});
+
+test('A clear stored drawing keeps its current coordinates even when older paths carry stale positions', () => {
+  const graph = { nodes: [box('a',0,0), box('b',480,0)], edges: [edge('a','b')] };
+  const origins = new Map([['b', { x: 230, y: 300, w: 80, h: 30, width: 130, height: 30 }]]);
+  assert.deepEqual(LGFRoutes.openGraph(graph.edges, entries(graph), { origins }), plan(graph));
+});
+
 test('Tightening translates a branch as a unit and keeps a safe gap to an unrelated image', () => {
   const a = box('a', 0, 0), b = box('b', 1300, 0), c = box('c', 1510, 0);
   const image = { ...box('img', 880, 0, 170, 80), kind: 'image' };

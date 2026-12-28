@@ -184,4 +184,25 @@ test('The route worker produces the full audited result for large graphs, includ
     const [actual] = await reply;
     assert.deepEqual(actual, { ...expected, routes: expected.routes.map(({ edge, from, to, ...route }) => route) });
   }
+  const nodes = [
+    ['source', 620, 40, 180, 38], ['upper', 190, 334, 360, 130], ['tip', 10, -68, 130, 34],
+    ['lower', 180, 692, 190, 38], ['label', 240, 20, 270, 96],
+  ].map(([id,x,y,w,h]) => ({ id, x, y, w, h, kind: 'text' }));
+  const original = nodes.map(node => ({ node, bounds: { left: node.x, top: node.y,
+    right: node.x + node.w, bottom: node.y + node.h } }));
+  const links = [['source','upper'],['upper','tip'],['lower','label']]
+    .map(([from,to]) => ({ id: from + to, from, to, kind: 'tree' }));
+  const origins = new Map(nodes.map(n => [n.id, { x:n.x, y:n.y, w:n.w, h:n.h, width:n.w, height:n.h }]));
+  Object.assign(origins.get('upper'), { y: 30, h: 100, height: 66 });
+  Object.assign(origins.get('label'), { y: 360, height: 52 });
+  const recovery = { origins, settings: { autoSpace: true } };
+  const reply = once(worker, 'message');
+  worker.postMessage({ edges: links, entries: original, recovery });
+  const [repaired] = await reply;
+  const sync = LGFRoutes.openGraph(links, original, recovery);
+  assert.deepEqual(repaired.positions, sync.positions);
+  assert.ok(repaired.positions.get('upper').y < repaired.positions.get('label').y);
+  assert.deepEqual(repaired.conflicts, []);
+  assert.deepEqual(repaired.routes.map(r => r.pieces), sync.routes.map(r => r.pieces));
+  assert.ok(repaired.routes.every(r => !r.curve && !r.misaligned && r.points.length === 2));
 });

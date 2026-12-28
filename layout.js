@@ -286,6 +286,14 @@
         window.LGFPaths.intersectsBox(line, { ...r, left:r.x, top:r.y }, 8))) continue;
       return delta;
     }
+    const incoming = routes.find(r => r.edge?.kind === 'tree' && r.to?.id === parent.id);
+    if (incoming && graph.settings?.autoSpace && !routes.some(r => r.from?.id === parent.id)) {
+      const [a, b] = incoming.points.slice(-2);
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const across = Math.abs(dx) > Math.abs(dy);
+      return { x: x - node.w / 2 - node.x + (across ? Math.sign(dx) * ((parent.right - parent.x + node.w) / 2 + level) : 0),
+        y: y - node.h / 2 - node.y + (across ? 0 : Math.sign(dy) * ((parent.bottom - parent.y + node.h) / 2 + level)) };
+    }
     return preferred;
   }
 
@@ -445,6 +453,111 @@
     return deltas;
   }
 
+  function straighten(graph, { origins, scope, focus } = {}) {
+    const gap = Math.max(12, graph.settings?.nodeGap ?? 32);
+    const level = Math.max(gap, graph.settings?.levelGap ?? 68);
+    const clearance = Math.min(24, Math.max(12, gap * .625));
+    const { parent, roots } = hierarchy(graph);
+    const fixed = new Set(roots);
+    const links = [], boxes = new Map();
+    for (const node of graph.nodes) {
+      if (isFrame(node) || ['freedraw', 'line', 'arrow'].includes(node.kind)) continue;
+      const { x, y, right, bottom } = nodeRect(node);
+      const w = (right - x) / 2, h = (bottom - y) / 2;
+      const ref = origins?.get(node.id) || node;
+      if (isLocked(node) || node.handPlaced || node.frameId || node.style?.angle || node.spoke ||
+          scope && !scope.has(node.id) || origins && !origins.has(node.id)) fixed.add(node.id);
+      boxes.set(node.id, { id: node.id, x: x + w, y: y + h, w, h, startX: x + w, startY: y + h,
+        ox: ref.x + ref.w / 2, oy: ref.y + ref.h / 2, ow: Math.min(w, ref.w / 2), oh: Math.min(h, ref.h / 2),
+        image: node.kind === 'image', degree: 0, spoke: node.spoke });
+    }
+    for (const edge of graph.edges) {
+      const a = boxes.get(edge.from), b = boxes.get(edge.to);
+      if (!a || !b || edge.kind !== 'tree' || parent.get(b.id) !== a.id || window.LGFRoutes.manualPath(edge)) {
+        fixed.add(edge.from); fixed.add(edge.to);
+        continue;
+      }
+      if (b.spoke) fixed.add(a.id);
+      a.degree++; b.degree++;
+      if (focus ? focus.has(edge.id) : !scope || scope.has(a.id) || scope.has(b.id)) links.push({ a, b });
+    }
+    if (!links.length) return new Map();
+    const active = focus && new Set();
+    const mark = box => { if (box.weight) active?.add(box.id); };
+    const all = [...boxes.values()];
+    for (const box of all) {
+      box.weight = fixed.has(box.id) ? 0 : (box.image ? .65 : 1) / Math.sqrt(box.degree || 1);
+    }
+    const byLeft = (a, b) => a.x - a.w - b.x + b.w;
+    const rightmost = new Float64Array(all.length);
+    for (let pass = 0; pass < 72; pass++) {
+      let moved = false;
+      all.sort(byLeft);
+      let right = -Infinity;
+      for (let i = 0; i < all.length; i++) rightmost[i] = right = Math.max(right, all[i].x + all[i].w);
+      for (const { a, b } of links) {
+        const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy);
+        if (!length) continue;
+        const nx = -dy / length, ny = dx / length;
+        const left = Math.min(a.x, b.x) - clearance, right = Math.max(a.x, b.x) + clearance;
+        const top = Math.min(a.y, b.y) - clearance, bottom = Math.max(a.y, b.y) + clearance;
+        let lo = 0, hi = all.length;
+        while (lo < hi) {
+          const j = (lo + hi) >> 1;
+          if (rightmost[j] <= left) lo = j + 1;
+          else hi = j;
+        }
+        for (let i = lo; i < all.length; i++) {
+          const c = all[i];
+          if (c.x - c.w >= right) break;
+          if (c === a || c === b || c.x + c.w <= left || c.y + c.h <= top || c.y - c.h >= bottom) continue;
+          const x = c.x - a.x, y = c.y - a.y, signed = x * nx + y * ny;
+          const depth = clearance + c.w * Math.abs(nx) + c.h * Math.abs(ny) - Math.abs(signed);
+          if (depth < .01) continue;
+          const t = Math.max(0, Math.min(1, (x * dx + y * dy) / (length * length)));
+          const wa = (1 - t) * a.weight, wb = t * b.weight;
+          const sum = c.weight + (1 - t) * wa + t * wb;
+          if (!sum) continue;
+          const offset = (depth + .1) * (signed < 0 ? -1 : 1) / sum;
+          a.x -= nx * offset * wa; a.y -= ny * offset * wa;
+          b.x -= nx * offset * wb; b.y -= ny * offset * wb;
+          c.x += nx * offset * c.weight; c.y += ny * offset * c.weight;
+          mark(a); mark(b); mark(c);
+          moved = true;
+        }
+      }
+      all.sort(byLeft);
+      for (let i = 0; i < all.length; i++) {
+        const a = all[i];
+        for (let j = i + 1; j < all.length; j++) {
+          const b = all[j];
+          if (b.x - b.w >= a.x + a.w + level + 1) break;
+          if (!(a.weight + b.weight)) continue;
+          if (active && !active.has(a.id) && !active.has(b.id)) continue;
+          const d = parent.get(a.id) === b.id || parent.get(b.id) === a.id ? level :
+            a.image && b.image ? gap * .75 : gap;
+          if (Math.abs(a.x - b.x) >= a.w + b.w + d || Math.abs(a.y - b.y) >= a.h + b.h + d) continue;
+          const horizontal = a.ow + b.ow - Math.abs(a.ox - b.ox) < a.oh + b.oh - Math.abs(a.oy - b.oy);
+          const axis = horizontal ? 'x' : 'y';
+          const sign = horizontal ? a.ox > b.ox : a.oy > b.oy;
+          const distance = (horizontal ? a.w + b.w : a.h + b.h) + d + .1;
+          const offset = ((sign ? distance : -distance) - (a[axis] - b[axis])) / (a.weight + b.weight);
+          a[axis] += a.weight * offset;
+          b[axis] -= b.weight * offset;
+          mark(a); mark(b);
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    const deltas = new Map();
+    for (const box of boxes.values()) {
+      const x = box.x - box.startX, y = box.y - box.startY;
+      if (Math.abs(x) + Math.abs(y) > 1e-6) deltas.set(box.id, { x, y });
+    }
+    return deltas;
+  }
+
   function travelLimit(a, b, dx, dy, clearance) {
     const interval = (lo, hi, delta) => {
       if (!delta) return [-Infinity, Infinity];
@@ -597,5 +710,5 @@
   }
 
   window.LGFLayout = { hierarchy, inferRootEdges, branchPositions, planInsertion, repairSpacing, formatNodes,
-    tightenBranches, scaleSpacing, spatialIndex, settle };
+    tightenBranches, scaleSpacing, spatialIndex, settle, straighten };
 })();

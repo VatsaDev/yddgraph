@@ -54,6 +54,34 @@
     return mix(box.center, control, t);
   }
 
+  function aimed(points, source, target) {
+    return pointsInto(points[0], points[1], source) && pointsInto(points.at(-1), points.at(-2), target);
+  }
+
+  function sightLines(source, target) {
+    if (!source || !target) return [];
+    const anchors = box => {
+      const mid = box.center;
+      const x = (box.right - box.left) * .43, y = (box.bottom - box.top) * .4;
+      return [mid, ...[x, -x].flatMap(dx => [0, y, -y].map(dy => ({ x: mid.x + dx, y: mid.y + dy }))),
+        { x: mid.x, y: mid.y + y }, { x: mid.x, y: mid.y - y }];
+    };
+    const exit = (box, p, q) => {
+      const dx = q.x - p.x, dy = q.y - p.y;
+      const tx = dx ? ((dx < 0 ? box.left - 10 : box.right + 10) - p.x) / dx : Infinity;
+      const ty = dy ? ((dy < 0 ? box.top - 10 : box.bottom + 10) - p.y) / dy : Infinity;
+      return Math.min(tx, ty);
+    };
+    const lines = [], ends = anchors(target);
+    for (const p of anchors(source)) for (const q of ends) {
+      const t = exit(source, p, q), u = exit(target, q, p);
+      if (t + u >= 1) continue;
+      const line = [mix(p,q,t), mix(q,p,u)];
+      if (dist(...line) > 12 && aimed(line, source, target)) lines.push(line);
+    }
+    return lines;
+  }
+
   function options(point, box, toward, fine = false) {
     if (!box) return [point];
     const r = pad(box, 10);
@@ -262,7 +290,13 @@
       for (const {p,q} of variants) {
         if (valid([p,q], local)) return make([p,q]);
       }
-      if (straightOnly) return null;
+      if (straightOnly) {
+        for (const line of sightLines(source, target)) {
+          const path = make(line);
+          if (fits(path, local, tightGap)) return path;
+        }
+        return null;
+      }
       const boxesOnly = local.filter(o => !o.piece), wires = local.filter(o => o.piece);
       const attempted = new Set();
       for (const {p,q} of [{p:a,q:b}, ...variants]) {
@@ -440,8 +474,8 @@
       const { edge } = path, record = records.get(path.id);
       if (record.manual || !edge.from || !edge.to) return;
       const source = byId.get(edge.from), target = byId.get(edge.to);
-      if (pointsInto(path.points[0], path.points[1], source) &&
-          pointsInto(path.points.at(-1), path.points.at(-2), target)) return;
+      if (!source || !target) return;
+      if (aimed(path.points, source, target)) return;
       remove(path.id);
       for (const [box, i, j] of [[target, path.points.length - 1, path.points.length - 2], [source, 0, 1]]) {
         const point = path.points[i], away = path.points[j];
@@ -462,6 +496,17 @@
           break;
         }
       }
+      if (!aimed(path.points, source, target)) {
+        const local = near(bounds([record.first, record.last, ...[source, target].flatMap(box =>
+          [{ x: box.left, y: box.top }, { x: box.right, y: box.bottom }])]), 24);
+        for (const line of sightLines(source, target)) {
+          const candidate = route(record, line);
+          if (!fits(candidate, local, tightGap)) continue;
+          path = candidate;
+          break;
+        }
+      }
+      if (!aimed(path.points, source, target)) path.misaligned = true;
       place(path);
     }
 
@@ -498,6 +543,42 @@
     return { routes, conflicts, hints: conflicts.length ? new Map() : nextHints };
   }
 
+  function openGraph(edges, entries, recovery) {
+    if (recovery && needsSpacing(edges, entries)) {
+      const { origins, settings } = recovery;
+      const nodes = entries.map(({ node }) => {
+        const ref = origins.get(node.id);
+        return ref ? { ...node, x: ref.x + (ref.w - ref.width) / 2, y: ref.y + (ref.h - ref.height) / 2,
+          w: ref.width, h: ref.height } : { ...node };
+      });
+      const graph = { nodes, edges, settings };
+      const shift = deltas => {
+        for (const node of nodes) {
+          const d = deltas.get(node.id);
+          if (d) { node.x += d.x; node.y += d.y; }
+        }
+      };
+      shift(window.LGFLayout.straighten(graph, { origins }));
+      shift(window.LGFLayout.settle(graph, { scope: origins, seeds: origins.keys() }));
+      const trial = nodes.map((node, i) => origins.has(node.id) ? { node,
+        bounds: { left: node.x, top: node.y, right: node.x + node.w, bottom: node.y + node.h } } : entries[i]);
+      const plan = routeGraph(edges, trial);
+      if (!plan.conflicts.length) {
+        plan.positions = new Map();
+        for (const { id, x, y, w, h } of nodes) if (origins.has(id)) plan.positions.set(id, { x, y, w, h });
+        return plan;
+      }
+    }
+    return routeGraph(edges, entries);
+  }
+
+  function needsSpacing(edges, entries) {
+    const paths = previewGraph(edges, entries).map(({ id, edge, points, pieces }) =>
+      ({ id, pieces: [...pieces, ...markers(edge, points)] }));
+    const boxes = entries.filter(({ node }) => !ignored.has(node.kind)).map(({ node, bounds }) => ({ id: node.id, ...bounds }));
+    return window.LGFPaths.audit(paths, boxes, 1.6).length > 0;
+  }
+
   const previewGraph = (edges, entries) => routeGraph(edges, entries, null, null, true);
-  window.LGFRoutes = { routeGraph, previewGraph, manualPath, bends, roundedCorner, cornerAmount, arrowSize, arrowOutline, markers };
+  window.LGFRoutes = { routeGraph, previewGraph, openGraph, manualPath, bends, roundedCorner, cornerAmount, arrowSize, arrowOutline, markers };
 })();

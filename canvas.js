@@ -271,6 +271,54 @@
       return window.LGFRoutes.routeGraph(graph.edges, entries, hints);
     }
 
+    static straighten(graph, plan, previous, scope) {
+      const eligible = r => r.edge.kind === 'tree' && r.from && r.to && !window.LGFRoutes.manualPath(r.edge);
+      const indirect = r => r.curve || r.misaligned;
+      const bends = new Set(plan.routes.filter(r => indirect(r) && eligible(r)).map(r => r.id));
+      const blocked = new Set(plan.conflicts.flatMap(c => [c.edge, c.other]));
+      if (!bends.size && !blocked.size) return;
+      const old = previous && new Map(previous.nodes.map(node => [node.id, node]));
+      const existing = previous && new Set(previous.edges.map(e => e.id));
+      const changed = graph.nodes.filter(node => {
+        if (!previous) return scope?.has(node.id);
+        const ref = old.get(node.id);
+        return !ref || node.x !== ref.x || node.y !== ref.y || node.w !== ref.w || node.h !== ref.h;
+      });
+      const touched = new Set(changed.map(n => n.id));
+      const focus = new Set(), crowded = new Set();
+      for (const r of plan.routes) {
+        if (!eligible(r) || !bends.has(r.id) && !blocked.has(r.id)) continue;
+        if ((scope || existing?.has(r.id)) && !touched.has(r.from.id) && !touched.has(r.to.id)) {
+          const direct = [center(r.from), center(r.to)];
+          if (!changed.some(n => window.LGFPaths.intersectsBox(direct, nodeBounds(n), 12))) continue;
+        }
+        focus.add(r.id);
+        if (r.misaligned) { crowded.add(r.from); crowded.add(r.to); }
+      }
+      if (!focus.size) return;
+      if (previous) for (const n of changed) {
+        if (n.autoChild) crowded.add(n);
+      }
+      if (crowded.size) for (const r of plan.routes) {
+        if (!eligible(r) || focus.has(r.id)) continue;
+        const line = [center(r.from), center(r.to)];
+        for (const n of crowded) {
+          if (!window.LGFPaths.intersectsBox(line, nodeBounds(n), 14)) continue;
+          focus.add(r.id);
+          break;
+        }
+      }
+      const deltas = window.LGFLayout.straighten(graph, { scope, focus });
+      const limit = Math.max(144, (graph.settings?.levelGap ?? 68) * 2);
+      if (!deltas.size || [...deltas.values()].some(d => Math.hypot(d.x, d.y) > limit)) return;
+      const trial = { ...graph, nodes: graph.nodes.map(n => ({ ...n })), edges: structuredClone(graph.edges) };
+      moveNodes(trial, deltas);
+      const next = LGFCanvas.plan(trial, undefined, plan.hints);
+      if (next.conflicts.length || next.routes.some(r => indirect(r) && eligible(r) && !bends.has(r.id))) return;
+      if (!plan.conflicts.length && !next.routes.some(r => !indirect(r) && bends.has(r.id) && focus.has(r.id))) return;
+      return { deltas, plan: next };
+    }
+
     constructor(canvas, callbacks = {}) {
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d", { alpha: false });
@@ -475,37 +523,58 @@
       this.geometryDirty = true;
     }
 
-    prepareRoutes() {
-      if (this.graph.edges.length < 100 || typeof Worker !== "function" || location.protocol === "file:") return;
+    acceptGeometry(data) {
+      const byId = new Map(this.graph.edges.map(edge => [edge.id, edge]));
+      for (const route of data.routes) {
+        const edge = route.edge = byId.get(route.id);
+        route.from = this.byId.get(edge.from);
+        route.to = this.byId.get(edge.to);
+      }
+      this.checkedGeometry = data;
+      this.routeHints = data.hints;
+      this.geometryDirty = true;
+      this.callbacks.onGeometry?.();
+      this.draw();
+    }
+
+    prepareRoutes(recovery) {
+      const background = this.graph.edges.length >= 100 && typeof Worker === "function" && location.protocol !== "file:";
+      if (!background && !recovery) return;
       const { nodes, edges } = this.graph;
       const entries = nodes.map(node => ({ node, bounds: nodeBounds(node) }));
+      const accept = data => {
+        if (data.positions) {
+          this.callbacks.onRecoverSpacing?.();
+          for (const node of nodes) {
+            const position = data.positions.get(node.id);
+            if (position) Object.assign(node, position);
+          }
+          delete data.positions;
+        }
+        this.acceptGeometry(data);
+      };
+      const local = () => accept(window.LGFRoutes.openGraph(edges, entries, recovery));
+      if (!background) return local();
       try {
-        const worker = this.routeWorker = new Worker("./route-worker.js?v=2");
+        const worker = this.routeWorker = new Worker("./route-worker.js?v=3");
         this.routeReady = new Promise(resolve => { this.finishRoutes = resolve; });
         this.previewRoutes = window.LGFRoutes.previewGraph(edges, entries);
         worker.onmessage = ({ data }) => {
           if (worker !== this.routeWorker || this.drag?.changed) return;
           this.cancelRouteCheck();
-          const byId = new Map(edges.map(edge => [edge.id, edge]));
-          for (const route of data.routes) {
-            const edge = route.edge = byId.get(route.id);
-            route.from = this.byId.get(edge.from);
-            route.to = this.byId.get(edge.to);
-          }
-          this.checkedGeometry = data;
-          this.routeHints = data.hints;
-          this.callbacks.onGeometry?.();
-          this.draw();
+          accept(data);
         };
         worker.onerror = worker.onmessageerror = () => {
           if (worker !== this.routeWorker) return;
           this.cancelRouteCheck();
-          this.draw();
+          if (recovery) local();
+          else this.draw();
         };
-        worker.postMessage({ edges, entries: entries.map(({ bounds, node: { id, kind, spoke, x, y, w, h } }) =>
-          ({ bounds, node: { id, kind, spoke, x, y, w, h } })) });
+        worker.postMessage({ edges, recovery, entries: entries.map(({ bounds, node: { id, kind, spoke, x, y, w, h, style } }) =>
+          ({ bounds, node: { id, kind, spoke, x, y, w, h, style: style?.angle ? { angle: style.angle } : undefined } })) });
       } catch {
         this.cancelRouteCheck();
+        if (recovery) local();
       }
     }
 

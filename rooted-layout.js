@@ -118,6 +118,40 @@
     return { ...joined, edges: joined.edges.map(edge => directed.get(edge.id) || edge) };
   }
 
+  function savedSpacing(graph, fonts) {
+    if (graph.settings?.autoSpace === false || graph.extras?.source !== 'excalidraw' ||
+        graph.extras.drawingLayout || graph.extras.straightened) return;
+    const origins = new Map(), fixed = new Set();
+    for (const edge of graph.edges) {
+      for (const side of ['from', 'to']) {
+        const id = edge[side], rect = edge.layoutPath?.[side];
+        if (edge.kind !== 'tree' || !Array.isArray(rect) || rect.length < 4 || !rect.slice(0, 4).every(Number.isFinite) ||
+            rect[2] <= 0 || rect[3] <= 0 || rect[4] || window.LGFRoutes.manualPath(edge)) {
+          fixed.add(id);
+          continue;
+        }
+        const [x, y, w, h] = rect;
+        origins.set(id, { x, y, w, h });
+      }
+    }
+    if (!origins.size) return;
+    const base = window.LGFText.baseSize(graph);
+    let changed = false;
+    for (const node of graph.nodes) {
+      const ref = origins.get(node.id);
+      if (!ref) continue;
+      if (fixed.has(node.id) || locked(node) || node.handPlaced || node.frameId || node.spoke ||
+          node.style?.angle || !['text','image'].includes(node.kind)) {
+        origins.delete(node.id);
+        continue;
+      }
+      const size = node.kind === 'text' ? window.LGFText.preferredBox(node, fonts.get(node.id), base) : node;
+      ref.width = size.w; ref.height = size.h;
+      if (Math.abs(ref.w - node.w) > .01 || Math.abs(ref.h - node.h) > .01) changed = true;
+    }
+    if (changed) return { origins, settings: graph.settings };
+  }
+
   function restoreDrawing(graph) {
     if (graph.extras?.source !== 'excalidraw' || graph.extras?.drawingLayout ||
         !graph.edges.some(edge => edge.layoutPath)) return graph;
@@ -172,5 +206,5 @@
     return { ...graph, nodes: [...projected.values()], edges, extras: { ...graph.extras, drawingLayout: 1 } };
   }
 
-  window.LGFRootedLayout = { rootOrphans, directedEdges, spacingTree, restoreDrawing };
+  window.LGFRootedLayout = { rootOrphans, directedEdges, spacingTree, restoreDrawing, savedSpacing };
 })();

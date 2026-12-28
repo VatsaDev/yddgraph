@@ -97,6 +97,12 @@
       positionHoverChild();
     },
     onGeometry: () => renderSaveState(),
+    onRecoverSpacing: () => {
+      graph.extras = { ...graph.extras, straightened: true };
+      record();
+      graph.extras = { ...graph.extras, drawingLayout: 3 };
+      scheduleSave(false);
+    },
     onTool: value => setTool(value),
     onContext: openContextMenu,
   });
@@ -114,6 +120,8 @@
     const limit = Math.max(12, Math.min(historyLimit, Math.floor(110000 / Math.max(1, graph.nodes.length + graph.edges.length))));
     if (past.length > limit) past.splice(0, past.length - limit);
     future = [];
+    $('undoButton').disabled = false;
+    $('redoButton').disabled = true;
   }
 
   function restore(state) {
@@ -128,6 +136,8 @@
     collapsed = new Set(state.collapsed);
     outlineFolded = new Set(state.outlineFolded);
     refresh(graph.viewport);
+    canvas.prepareRoutes();
+    renderSaveState();
     scheduleSave();
   }
 
@@ -145,7 +155,7 @@
     status('Redid last change');
   }
 
-  function finishChange(before, message, retry) {
+  function finishChange(before, message, retry, formatScope) {
     refresh();
     canvas.ensureGeometry();
     if (canvas.checkedGeometry.conflicts.length && retry) {
@@ -153,6 +163,8 @@
       refresh();
       canvas.ensureGeometry();
     }
+    const formatting = formatScope !== undefined;
+    if (formatting || graph.settings.autoSpace && before) tryStraighten(formatScope, before, formatting);
     const conflicts = canvas.checkedGeometry.conflicts;
     if (conflicts.length) {
       if (before) restore(before);
@@ -160,17 +172,15 @@
       return false;
     }
     record(before);
-    $('undoButton').disabled = false;
-    $('redoButton').disabled = true;
     scheduleSave();
     if (message) status(message);
     return true;
   }
 
-  function change(callback, message) {
+  function change(callback, message, formatScope) {
     const before = snapshot();
     callback();
-    return finishChange(before, message);
+    return finishChange(before, message, null, formatScope);
   }
 
   function status(message) {
@@ -1592,7 +1602,7 @@
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
     if (original === graph && !deltas.size && !sizes.size && !updates.size && !additions.length && !changedSettings) {
       canvas.ensureGeometry();
-      status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Move the surrounding nodes farther apart.' :
+      if (!tryStraighten(scope)) status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Move the surrounding nodes farther apart.' :
         'Spacing and paths are clear');
       return;
     }
@@ -1601,8 +1611,22 @@
       if (scope) boxedNodes = new Set(prepared.scope);
       canvas.moveNodes(deltas, { carryLooseEnds: true });
     }, scope ? 'Formatted selection' : settings ? 'Updated spacing' :
-      original !== graph ? 'Restored Excalidraw positions and checked all paths' : 'Formatted graph and checked all paths');
+      original !== graph ? 'Restored Excalidraw positions and checked all paths' : 'Formatted graph and checked all paths', prepared.scope);
     if (applied && refit) canvas.fit();
+  }
+
+  function tryStraighten(scope, before, formatting = true) {
+    const direct = window.LGFCanvas.straighten(graph, canvas.checkedGeometry, formatting ? null : before.graph, scope);
+    if (!direct) return false;
+    if (!before) record();
+    canvas.moveNodes(direct.deltas);
+    canvas.acceptGeometry(direct.plan);
+    renderProperties();
+    if (!before) {
+      scheduleSave();
+      status('Straightened connections');
+    }
+    return true;
   }
 
   function autoFix() {
@@ -1631,7 +1655,7 @@
     const deltas = layout.formatNodes(projected, scope);
     if (!repaired.size && !redundant.size && !deltas.size && !inferred.size && !attached.length && !oriented.size) {
       canvas.ensureGeometry();
-      status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Try Auto format.' : 'No graph fixes needed');
+      if (!tryStraighten(scope)) status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Try Auto format.' : 'No graph fixes needed');
       return;
     }
     change(() => {
@@ -1641,7 +1665,7 @@
     }, 'Checked all paths' +
       (repaired.size ? ' · ' + repaired.size + ' arrows reattached' : '') +
       (attached.length ? ' · ' + attached.length + ' groups connected' : '') +
-      (redundant.size ? ' · ' + redundant.size + ' duplicates removed' : ''));
+      (redundant.size ? ' · ' + redundant.size + ' duplicates removed' : ''), scope);
   }
 
   const bulletPattern = /^(\s*)(?:[-*+]|\d+[.)])\s+(\S.*)$/;
@@ -1918,7 +1942,7 @@
     boxedNodes = new Set(savedState?.boxed || []);
     $('outlineSearch').value = savedState?.query || '';
     refresh(graph.viewport || { x: 0, y: 0, zoom: 1 });
-    canvas.prepareRoutes();
+    canvas.prepareRoutes(rootedLayout.savedSpacing(graph, canvas.fontSizes));
     renderSaveState();
     if (!graph.viewport && graph.nodes.length) canvas.fit();
     setTool('select');
@@ -2211,9 +2235,14 @@
     menu('spacingMenu', 'spacingButton', false);
   });
   listen('repairButton', 'click', () => {
-    const deltas = boxedNodes.size ? layout.formatNodes(graph, boxedNodes) : layout.repairSpacing(graph);
-    if (deltas.size) change(() => canvas.moveNodes(deltas), `Repositioned ${deltas.size.toLocaleString()} ${deltas.size === 1 ? 'node' : 'nodes'}`);
-    else status('No crowded nodes found');
+    const scope = boxedNodes.size ? boxedNodes : null;
+    const deltas = scope ? layout.formatNodes(graph, scope) : layout.repairSpacing(graph);
+    if (deltas.size) {
+      change(() => canvas.moveNodes(deltas), `Repositioned ${deltas.size.toLocaleString()} ${deltas.size === 1 ? 'node' : 'nodes'}`, scope);
+    } else {
+      canvas.ensureGeometry();
+      if (!tryStraighten(scope)) status(canvas.checkedGeometry.conflicts.length ? 'Some paths are blocked. Try Auto format.' : 'No crowded nodes found');
+    }
     menu('spacingMenu', 'spacingButton', false);
   });
   listen('snapToggle', 'change', event => change(() => { graph.settings.snap = event.target.checked; }));
