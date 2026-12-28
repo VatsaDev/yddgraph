@@ -178,7 +178,7 @@
     return pieces;
   }
 
-  function routeGraph(edges, entries, hints, priority = null) {
+  function routeGraph(edges, entries, hints, priority = null, preview = false) {
     const check = window.LGFPaths;
     const boxes = entries.filter(({ node }) => !ignored.has(node.kind))
       .map(({ node, bounds }) => ({ id: node.id, ...bounds, center: center(bounds), node }));
@@ -231,6 +231,11 @@
       return { id: edge.id, edge, points, rounded, curve, pieces: check.pieces(edge, points, curve, rounded),
         bounds: bounds(points), from: byId.get(edge.from)?.node, to: byId.get(edge.to)?.node,
         rerouted: curve || points.length === 2 && (waypoints.length > 0 || edge.points?.length > 2) };
+    }
+
+    if (preview) {
+      return [...records.values()].map(record =>
+        route(record, [record.first, ...record.waypoints, record.last]));
     }
 
     function solve(record, straightOnly = false) {
@@ -493,5 +498,6 @@
     return { routes, conflicts, hints: conflicts.length ? new Map() : nextHints };
   }
 
-  window.LGFRoutes = { routeGraph, manualPath, bends, roundedCorner, cornerAmount, arrowSize, arrowOutline, markers };
+  const previewGraph = (edges, entries) => routeGraph(edges, entries, null, null, true);
+  window.LGFRoutes = { routeGraph, previewGraph, manualPath, bends, roundedCorner, cornerAmount, arrowSize, arrowOutline, markers };
 })();

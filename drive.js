@@ -7,7 +7,7 @@
   const marker = 'graph-v1';
   const folderName = '.yddgraph';
   const folderType = 'application/vnd.google-apps.folder';
-  const fields = 'id,name,version,modifiedTime,appProperties,trashed,parents,mimeType';
+  const fields = 'id,name,version,modifiedTime,appProperties,trashed,parents,mimeType,size';
   const idPattern = /^[a-z0-9_-]+\.apps\.googleusercontent\.com$/i;
   let library;
   let configuration;
@@ -98,24 +98,25 @@
     });
   }
 
-  function createClient(token, seconds, request = (...args) => fetch(...args)) {
+  function createClient(token, seconds, request = (...args) => fetch(...args), idleMs = 20000) {
     const expires = Date.now() + Math.max(0, seconds - 25) * 1000;
     const controller = new AbortController();
     let folder;
     const active = () => !!token && !controller.signal.aborted && Date.now() < expires;
     async function call(url, options = {}) {
-      if (!active()) throw httpError('Reconnect Google Drive to finish saving.', 401);
+      if (!active()) throw httpError('Reconnect Google Drive to continue.', 401);
       let response;
       try {
-        response = await request(url, { ...options, redirect: 'error', signal: controller.signal,
+        response = await request(url, { signal: controller.signal, ...options, redirect: 'error',
           headers: { ...options.headers, Authorization: 'Bearer ' + token } });
       } catch (error) {
         if (controller.signal.aborted) throw httpError('Google Drive is disconnected.', 401);
-        throw httpError('Google Drive is unreachable. Your changes are queued.', 0, true);
+        if (options.signal?.aborted) throw options.signal.reason;
+        throw httpError('Google Drive is unreachable. Check your connection.', 0, true);
       }
       if (response.status === 401) {
         token = '';
-        throw httpError('Reconnect Google Drive to finish saving.', 401);
+        throw httpError('Reconnect Google Drive to continue.', 401);
       }
       if (!response.ok) {
         if (response.status === 404 && options.method !== 'PUT') throw httpError('This Drive file is unavailable.', 404);
@@ -132,6 +133,30 @@
       return api + '/files/' + encodeURIComponent(id);
     }
 
+    async function read(url, signal, consume, headers) {
+      const deadline = new AbortController();
+      const combined = AbortSignal.any([controller.signal, deadline.signal, ...(signal ? [signal] : [])]);
+      let timer;
+      function pulse() {
+        clearTimeout(timer);
+        timer = setTimeout(() => deadline.abort(), idleMs);
+      }
+      pulse();
+      try {
+        combined.throwIfAborted();
+        const response = await call(url, { signal: combined, headers });
+        pulse();
+        const value = await consume(response, pulse);
+        combined.throwIfAborted();
+        return value;
+      } catch (error) {
+        if (deadline.signal.aborted) throw httpError('Google Drive stopped responding. Try again.', 408, true);
+        if (controller.signal.aborted) throw httpError('Google Drive is disconnected.', 401);
+        if (signal?.aborted) throw signal.reason;
+        throw error;
+      } finally { clearTimeout(timer); }
+    }
+
     async function listByTag(tag) {
       const found = [];
       let page;
@@ -139,7 +164,7 @@
         const params = new URLSearchParams({ q: "trashed = false and appProperties has { key = 'yddgraph' and value = '" + tag + "' }",
           spaces: 'drive', orderBy: 'modifiedTime desc', pageSize: '100', fields: 'nextPageToken,files(' + fields + ')' });
         if (page) params.set('pageToken', page);
-        const result = await (await call(api + '/files?' + params)).json();
+        const result = await read(api + '/files?' + params, null, response => response.json());
         found.push(...(result.files || []));
         page = result.nextPageToken;
       } while (page);
@@ -171,13 +196,98 @@
       return folder;
     }
 
-    async function meta(id) {
-      const reply = await call(fileURL(id) + '?fields=' + fields);
-      return { file: await reply.json(), etag: reply.headers.get('ETag') };
+    async function meta(id, signal) {
+      return read(fileURL(id) + '?fields=' + fields, signal, async reply =>
+        ({ file: await reply.json(), etag: reply.headers.get('ETag') }));
     }
 
-    async function download(id) {
-      return (await call(fileURL(id) + '?alt=media')).blob();
+    async function transfer(response, pulse, onChunk) {
+      if (!response.body) return onChunk(new Uint8Array(await response.arrayBuffer()));
+      const reader = response.body.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read().catch(() => {
+            throw httpError('The Drive download was interrupted.', 0, true);
+          });
+          if (done) break;
+          pulse();
+          await onChunk(value);
+        }
+      } catch (error) {
+        void reader.cancel().catch(() => {});
+        throw error;
+      } finally { reader.releaseLock(); }
+    }
+
+    async function download(id, { signal, progress } = {}) {
+      return read(fileURL(id) + '?alt=media', signal, async (response, pulse) => {
+        const chunks = [], total = Number(response.headers.get('Content-Length'));
+        let loaded = 0;
+        await transfer(response, pulse, data => {
+          chunks.push(data);
+          loaded += data.length;
+          progress?.(loaded, total);
+        });
+        return new Blob(chunks, { type: response.headers.get('Content-Type') || '' });
+      });
+    }
+
+    async function archive(id, { signal, progress } = {}) {
+      const { file } = await meta(id, signal);
+      const size = Number(file.size);
+      if (!Number.isSafeInteger(size) || size < 22 || size >= 0xffffffff) throw new Error('Invalid Drive image archive size.');
+      const url = fileURL(id) + '?alt=media';
+      let full, loaded = 0, triedRange = false;
+      async function range(start, end, onData) {
+        signal?.throwIfAborted();
+        if (!(Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end <= size && start < end)) {
+          throw new Error('Invalid image archive range.');
+        }
+        if (full) {
+          const bytes = full.subarray(start, end);
+          await onData?.(bytes);
+          return bytes;
+        }
+        const part = new Uint8Array(end - start);
+        const probe = !triedRange;
+        triedRange = true;
+        let plain = false;
+        let offset = start;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await read(url, signal, async (response, pulse) => {
+              const partial = response.status === 206;
+              const header = response.headers.get('Content-Range');
+              if (partial && header && header !== `bytes ${offset}-${end - 1}/${size}`) {
+                throw new Error('Google Drive returned an unexpected image range.');
+              }
+              const target = partial || part.length === size ? part : new Uint8Array(size);
+              let cursor = partial ? offset - start : 0;
+              await transfer(response, pulse, async data => {
+                if (cursor + data.length > target.length) throw new Error('The image archive changed on Drive.');
+                target.set(data, cursor);
+                cursor += data.length;
+                if (partial) offset += data.length;
+                loaded += data.length;
+                progress?.(Math.min(size, loaded), size);
+                if (partial) await onData?.(part.subarray(0, cursor));
+              });
+              if (cursor !== target.length) throw httpError('The image download was cut short.', 0, true);
+              if (!partial || part.length === size) full = target;
+              if (!partial) {
+                if (part !== full) part.set(full.subarray(start, end));
+                await onData?.(part);
+              }
+            }, plain ? {} : { Range: `bytes=${offset}-${end - 1}` });
+            return part;
+          } catch (error) {
+            if (attempt || signal?.aborted || !active() || offset >= end) throw error;
+            plain = probe && offset === start && (error.status === 416 || error.status === 0);
+            if (!plain && !error.retry) throw error;
+          }
+        }
+      }
+      return { size, range };
     }
 
     function folderParams(params, file, parent) {
@@ -248,8 +358,8 @@
       return saved;
     }
 
-    const identity = () => call(api + '/about?fields=user(permissionId,displayName)').then(response => response.json()).then(data => data.user);
-    return Object.freeze({ active, identity, list: () => listByTag(marker), meta, download, write, organize,
+    const identity = () => read(api + '/about?fields=user(permissionId,displayName)', null, response => response.json()).then(data => data.user);
+    return Object.freeze({ active, identity, list: () => listByTag(marker), meta, download, archive, write, organize,
       disconnect() { token = ''; controller.abort(); } });
   }
 

@@ -153,7 +153,7 @@
     return makeZip([[filename, utf8.encode(document)], ...entries]);
   }
 
-  function readDirectory(bytes) {
+  function readDirectory(bytes, base = 0) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const u16 = (offset) => view.getUint16(offset, true);
     const u32 = (offset) => view.getUint32(offset, true);
@@ -169,11 +169,12 @@
     const count = u16(end + 10);
     const directoryLength = u32(end + 12);
     const directoryOffset = u32(end + 16);
-    if (count > ZIP.maxFiles || directoryOffset + directoryLength > end) throw invalid('the archive directory is invalid.');
-    const directoryEnd = directoryOffset + directoryLength;
+    if (count > ZIP.maxFiles || directoryOffset + directoryLength > base + end) throw invalid('the archive directory is invalid.');
+    if (directoryOffset < base) return { directoryOffset };
+    const directoryEnd = directoryOffset + directoryLength - base;
     const entries = [];
     const seen = new Set();
-    let cursor = directoryOffset;
+    let cursor = directoryOffset - base;
     for (let index = 0; index < count; index += 1) {
       if (cursor + 46 > directoryEnd || u32(cursor) !== ZIP.central) throw invalid('a directory entry is damaged.');
       const flags = u16(cursor + 8);
@@ -194,12 +195,15 @@
       }
       if (seen.has(path)) throw invalid(`the entry ${path} appears more than once.`);
       seen.add(path);
-      const content = async () => {
+      if (offset + 30 + packedSize > directoryOffset) throw invalid(`the end of ${path} is missing.`);
+      const content = async (block = bytes, startAt = 0) => {
         if (flags & 1) throw invalid('password-protected entries are unsupported.');
-        if (offset + 30 > directoryOffset || u32(offset) !== ZIP.local) throw invalid(`the entry ${path} is damaged.`);
-        const start = offset + 30 + u16(offset + 26) + u16(offset + 28);
-        if (start + packedSize > directoryOffset) throw invalid(`the end of ${path} is missing.`);
-        const payload = bytes.subarray(start, start + packedSize);
+        const local = offset - startAt;
+        const header = new DataView(block.buffer, block.byteOffset, block.byteLength);
+        if (local < 0 || local + 30 > block.length || header.getUint32(local, true) !== ZIP.local) throw invalid(`the entry ${path} is damaged.`);
+        const start = local + 30 + header.getUint16(local + 26, true) + header.getUint16(local + 28, true);
+        if (start + packedSize > block.length || startAt + start + packedSize > directoryOffset) throw invalid(`the end of ${path} is missing.`);
+        const payload = block.subarray(start, start + packedSize);
         let decoded;
         if (method === 0) decoded = payload;
         else if (method === 8) decoded = await inflate(payload, size);
@@ -207,9 +211,9 @@
         if (decoded.byteLength !== size || crc32(decoded) !== crc) throw invalid(`the contents of ${path} are damaged.`);
         return decoded;
       };
-      entries.push({ path, content });
+      entries.push({ path, content, offset });
     }
-    return entries;
+    return { entries, directoryOffset };
   }
 
   async function inflate(payload, size) {
@@ -244,7 +248,7 @@
 
   async function readBundle(input) {
     const bytes = input instanceof Uint8Array ? input : new Uint8Array(input instanceof ArrayBuffer ? input : await input.arrayBuffer());
-    const entries = readDirectory(bytes);
+    const { entries } = readDirectory(bytes);
     const candidates = entries.filter(({ path }) => /\.(?:lgf|excalidraw|md|json|dot|gv)$/i.test(path));
     const priority = (path) => path.split('/').length * 4 + (/\.lgf$/i.test(path) ? 0
       : /\.graph\.md$/i.test(path) ? 1 : /\.(?:excalidraw|dot|gv)$/i.test(path) ? 2 : 3);
@@ -266,5 +270,79 @@
     return root.LGFFormats.readGraph(textDecoder.decode(await document.content()), document.path, attachments);
   }
 
-  root.LGFBundles = Object.freeze({ createBundle, readBundle });
+  async function streamImages(source, { signal, assets, visible, onPlan, onImage }) {
+    const { size, range } = source;
+    let base = Math.max(0, size - 65557);
+    let directory = readDirectory(await range(base, size), base);
+    if (!directory.entries) {
+      base = directory.directoryOffset;
+      directory = readDirectory(await range(base, size), base);
+    }
+    const entries = directory.entries?.sort((a, b) => a.offset - b.offset);
+    const manifest = entries?.find(e => /\.lgf$/i.test(e.path));
+    if (!manifest) throw new Error('The image archive is missing its manifest.');
+    for (let i = 0; i < entries.length; i++) {
+      entries[i].end = entries[i + 1]?.offset ?? directory.directoryOffset;
+    }
+    const block = await range(manifest.offset, manifest.end);
+    const text = textDecoder.decode(await manifest.content(block, manifest.offset));
+    const catalog = await root.LGFFormats.readGraph(text, manifest.path);
+    const files = new Map(entries.map(e => [e.path, e]));
+    const images = [];
+    files.delete(manifest.path);
+    let total = 0;
+    for (const [id, asset] of Object.entries(catalog.assets)) {
+      const entry = files.get(asset?.reference);
+      if (!entry) {
+        if (asset?.mimeType && /^images\//.test(asset.reference)) throw new Error('The Drive archive is missing an image.');
+        continue;
+      }
+      if (!Object.hasOwn(assets, id) || !assets[id] || typeof assets[id] !== 'object') {
+        throw new Error('The image archive does not match this graph.');
+      }
+      files.delete(entry.path);
+      total++;
+      if (!assets[id].dataURL) images.push({ id, asset, entry, visible: !!visible?.(id) });
+    }
+    if (!total || files.size) throw new Error('The Drive image manifest is incomplete.');
+    onPlan?.(total - images.length, total);
+    images.sort((a, b) => a.entry.offset - b.entry.offset);
+    const groups = [];
+    for (const image of images) {
+      const { offset, end } = image.entry;
+      let group = groups.at(-1);
+      if (!group || group.end !== offset || end - group.start > 8 * 1024 * 1024 ||
+          (image.visible && !group.visible && offset - group.start > 512 * 1024)) {
+        group = { start: offset, images: [], visible: false };
+        groups.push(group);
+      }
+      group.images.push(image);
+      group.visible ||= image.visible;
+      group.end = end;
+    }
+    groups.sort((a, b) => Number(b.visible) - Number(a.visible));
+    async function worker() {
+      for (let group; (group = groups.shift());) {
+        signal?.throwIfAborted();
+        let index = 0;
+        await range(group.start, group.end, async bytes => {
+          while (index < group.images.length && group.images[index].entry.end <= group.start + bytes.length) {
+            const { id, asset, entry } = group.images[index++];
+            const data = await entry.content(bytes, group.start);
+            signal?.throwIfAborted();
+            if (!data.length) throw new Error('The image archive contains an empty image.');
+            const decoded = await root.LGFFormats.attachmentData(data, entry.path, asset.mimeType);
+            if (!decoded.dataURL) throw new Error('Invalid image in Drive archive.');
+            signal?.throwIfAborted();
+            onImage(id, decoded);
+          }
+        });
+        if (index !== group.images.length) throw new Error('The image download is incomplete.');
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(3, groups.length) }, worker));
+    return images.length;
+  }
+
+  root.LGFBundles = Object.freeze({ createBundle, readBundle, streamImages });
 }(typeof window === 'undefined' ? globalThis : window));

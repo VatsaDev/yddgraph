@@ -346,6 +346,7 @@
 
     destroy() {
       this.destroyed = true;
+      this.cancelRouteCheck();
       this.cancelNavigation();
       for (const cached of this.images.values()) cached.preview?.close();
       this.images.clear();
@@ -358,6 +359,7 @@
     }
 
     setGraph(graph, { viewport } = {}) {
+      this.cancelRouteCheck();
       this.cancelNavigation();
       if (this.graph.assets !== graph.assets) {
         for (const cached of this.images.values()) cached.preview?.close();
@@ -463,7 +465,56 @@
       this.draw(true);
     }
 
+    cancelRouteCheck() {
+      if (!this.routeWorker) return;
+      this.routeWorker.terminate();
+      this.routeWorker = null;
+      this.finishRoutes?.();
+      this.finishRoutes = this.routeReady = null;
+      this.previewRoutes = null;
+      this.geometryDirty = true;
+    }
+
+    prepareRoutes() {
+      if (this.graph.edges.length < 100 || typeof Worker !== "function" || location.protocol === "file:") return;
+      const { nodes, edges } = this.graph;
+      const entries = nodes.map(node => ({ node, bounds: nodeBounds(node) }));
+      try {
+        const worker = this.routeWorker = new Worker("./route-worker.js?v=1");
+        this.routeReady = new Promise(resolve => { this.finishRoutes = resolve; });
+        this.previewRoutes = window.LGFRoutes.previewGraph(edges, entries);
+        worker.onmessage = ({ data }) => {
+          if (worker !== this.routeWorker || this.drag?.changed) return;
+          this.cancelRouteCheck();
+          const byId = new Map(edges.map(edge => [edge.id, edge]));
+          for (const route of data.routes) {
+            const edge = route.edge = byId.get(route.id);
+            route.from = this.byId.get(edge.from);
+            route.to = this.byId.get(edge.to);
+          }
+          this.checkedGeometry = data;
+          this.routeHints = data.hints;
+          this.callbacks.onGeometry?.();
+          this.draw();
+        };
+        worker.onerror = worker.onmessageerror = () => {
+          if (worker !== this.routeWorker) return;
+          this.cancelRouteCheck();
+          this.draw();
+        };
+        worker.postMessage({ edges, entries: entries.map(({ bounds, node: { id, kind, spoke, x, y, w, h } }) =>
+          ({ bounds, node: { id, kind, spoke, x, y, w, h } })) });
+      } catch {
+        this.cancelRouteCheck();
+      }
+    }
+
     ensureGeometry() {
+      this.cancelRouteCheck();
+      this.ensureDisplay();
+    }
+
+    ensureDisplay() {
       if (!this.geometryDirty) return;
       this.navigationOverview = null;
       this.visibleNodes = this.graph.nodes.filter((node) => !this.hidden.has(node.id));
@@ -478,12 +529,12 @@
           this.edgesByNode.get(id).push(edge);
         }
       }
-      if (!this.checkedGeometry) {
+      if (!this.checkedGeometry && !this.previewRoutes) {
         this.checkedGeometry = LGFCanvas.plan(this.graph, this.hidden.size ? undefined : this.nodesWithBounds, this.routeHints);
         this.routeHints = this.checkedGeometry.hints;
         this.callbacks?.onGeometry?.();
       }
-      this.routes = this.checkedGeometry.routes.filter(({ edge }) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to));
+      this.routes = (this.previewRoutes || this.checkedGeometry.routes).filter(({ edge }) => !this.hidden.has(edge.from) && !this.hidden.has(edge.to));
       this.routeById = new Map(this.routes.map((route) => [route.edge.id, route]));
       this.drawList = this.nodesWithBounds.slice();
       this.edgeStack = this.routes.slice().sort((a, b) =>
@@ -499,7 +550,7 @@
 
     fit(nodes) {
       this.cancelNavigation();
-      this.ensureGeometry();
+      this.ensureDisplay();
       const targets = Array.isArray(nodes) ? nodes : [nodes];
       const bounds = nodes == null ? this.fullBounds : combinedBounds(targets
         .map((entry) => typeof entry === "string" ? this.byId.get(entry) : entry).filter(Boolean));
@@ -579,7 +630,7 @@
         this.focus(id);
         return;
       }
-      this.ensureGeometry();
+      this.ensureDisplay();
       if (startAtNode && this.byId.has(fromId)) this.focus(fromId);
       const parents = new Map([[fromId, null]]);
       const queue = this.byId.has(fromId) ? [fromId] : [];
@@ -675,6 +726,7 @@
     }
 
     moveNodes(deltas, options) {
+      this.cancelRouteCheck();
       moveNodes(this.graph, deltas, options);
       this.checkedGeometry = null;
       this.geometryDirty = true;
@@ -682,7 +734,7 @@
     }
 
     moveDraggingNode(node, target) {
-      this.ensureGeometry();
+      this.ensureDisplay();
       const delta = { x: target.x - node.x, y: target.y - node.y };
       if (!delta.x && !delta.y) return;
       node.x = target.x;
@@ -792,7 +844,7 @@
     }
 
     hitNode(point) {
-      this.ensureGeometry();
+      this.ensureDisplay();
       const padding = Math.min(12, 3 / this.camera.zoom);
       for (let i = this.visibleNodes.length - 1; i >= 0; i--) {
         const node = this.visibleNodes[i];
@@ -820,7 +872,7 @@
     }
 
     hitEdge(point) {
-      this.ensureGeometry();
+      this.ensureDisplay();
       const padding = 7 / this.camera.zoom;
       const area = { left: point.x - padding, right: point.x + padding, top: point.y - padding, bottom: point.y + padding };
       let nearest = null;
@@ -886,7 +938,7 @@
 
     hitEdgeGrip(point) {
       if (this.groupSelection.size > 1 || this.selection?.kind !== "edge" || this.tool !== "select") return null;
-      this.ensureGeometry();
+      this.ensureDisplay();
       const route = this.routeById.get(this.selection.id);
       const handles = this.edgeGrips(route);
       let grip;
@@ -1074,6 +1126,7 @@
       this.drag = null;
       this.guides = null;
       if (drag.changed) {
+        this.cancelRouteCheck();
         if (drag.type === "edge" && drag.side && !cancelled) this.bindEdge(drag, point);
         this.checkedGeometry = null;
         this.geometryDirty = true;
@@ -1095,7 +1148,7 @@
         if (moved) {
           this.suppressDoubleClick = true;
           const box = pointBounds([drag.point, point]);
-          this.ensureGeometry();
+          this.ensureDisplay();
           const ids = this.nodesWithBounds.filter((entry) => hitsMarquee(entry, box)).map(({ node }) => node.id);
           this.setSelection(ids.length === 1 ? ids[0] : null);
           this.setGroupSelection(ids);
@@ -1223,7 +1276,7 @@
     snapped(node, x, y, ignore) {
       this.guides = null;
       if (ignore || this.graph.settings?.snap === false) return { x, y };
-      this.ensureGeometry();
+      this.ensureDisplay();
       const threshold = Math.min(50, 8 / this.camera.zoom);
       const grid = this.gridSize();
       let sx = { offset: Infinity };
@@ -1326,7 +1379,7 @@
     }
 
     paint() {
-      this.ensureGeometry();
+      this.ensureDisplay();
       const { width, height, dpr } = this.sizeCanvas(this.canvas);
       this.width = width;this.height = height;
       const { x, y, zoom } = this.camera, ctx = this.ctx;

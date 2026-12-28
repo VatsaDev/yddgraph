@@ -55,6 +55,8 @@
   const freshDriveFile = () => ({ key: uid(), ref: {}, pack: null });
   let driveFile = freshDriveFile();
   let driveClient, driveAccount;
+  let openingDrive;
+  const mediaLoads = new Map();
   let localInfo = 'Local workspace', driveInfo = '';
   let tabs = [{ id: uid(), graph }];
   let activeTabId = tabs[0].id;
@@ -125,8 +127,7 @@
     boxedNodes = new Set(state.boxedNodes || []);
     collapsed = new Set(state.collapsed);
     outlineFolded = new Set(state.outlineFolded);
-    canvas.setGraph(graph, { viewport: graph.viewport });
-    refresh();
+    refresh(graph.viewport);
     scheduleSave();
   }
 
@@ -193,7 +194,20 @@
 
   function renderSaveState() {
     const count = canvas.checkedGeometry?.conflicts.length;
-    setText('graphInfo', count ? count + ' unresolved ' + (count === 1 ? 'overlap' : 'overlaps') + ' · Try Auto format' : driveInfo || localInfo);
+    const pending = !!driveFile.pack?.pending;
+    const loading = mediaLoads.get(driveFile);
+    hide('driveMedia', !pending);
+    hide('graphInfo', pending);
+    $('exportButton').disabled = pending;
+    if (pending) {
+      const button = $('driveMedia');
+      const connected = driveClient?.active() && driveAccount?.permissionId === driveFile.owner;
+      button.disabled = !!loading;
+      button.textContent = loading?.message || (connected ? 'Retry images' : 'Reconnect for images');
+      button.title = 'Drive sync and export resume when all images are loaded.';
+    }
+    setText('graphInfo', canvas.routeWorker ? 'Checking connections…' :
+      count ? count + ' unresolved ' + (count === 1 ? 'overlap' : 'overlaps') + ' · Try Auto format' : driveInfo || localInfo);
   }
 
   async function save() {
@@ -286,7 +300,7 @@
     if (!force && !driveFile.ref.id && !graph.nodes.length && !graph.edges.length && graph.title === 'Untitled graph') return;
     driveFile.dirty = true;
     if (!driveClient && !driveFile.owner) return;
-    if (driveFile.conflict) return;
+    if (driveFile.conflict || driveFile.pack?.pending) return;
     const doc = driveFile;
     if (driveAccount && !doc.owner) doc.owner = driveAccount.permissionId;
     queuedDocuments.add(doc.key);
@@ -306,7 +320,7 @@
   function queueOtherDriveTabs() {
     for (const tab of [...tabs, ...closedTabs]) {
       const doc = tab.drive;
-      if (tab.id === activeTabId || !doc?.dirty || doc.conflict || doc.owner !== driveAccount?.permissionId ||
+      if (tab.id === activeTabId || !doc?.dirty || doc.conflict || doc.pack?.pending || doc.owner !== driveAccount?.permissionId ||
           queuedDocuments.has(doc.key)) continue;
       queuedDocuments.add(doc.key);
       driveQueue.enqueue(doc, () => copyDriveGraph(tab.graph));
@@ -322,7 +336,7 @@
         get.onerror = () => reject(get.error);
       });
       for (const { doc, graph } of drafts) {
-        if (!doc.dirty || doc.conflict || doc.owner !== driveAccount?.permissionId ||
+        if (!doc.dirty || doc.conflict || doc.pack?.pending || doc.owner !== driveAccount?.permissionId ||
             doc.key === driveFile.key || queuedDocuments.has(doc.key)) continue;
         queuedDocuments.add(doc.key);
         driveQueue.enqueue(doc, () => graph);
@@ -341,6 +355,7 @@
   }
 
   async function writeDrive(doc, content) {
+    if (doc.pack?.pending) throw new Error('Waiting for Drive images before saving.');
     const client = driveClient, account = driveAccount;
     if (!client?.active() || !account) throw new Error('Reconnect Google Drive to finish saving.');
     if (doc.owner && doc.owner !== account.permissionId) {
@@ -404,7 +419,8 @@
     hide('driveSetup', connected);
     hide('driveFiles', !connected);
     hide('driveCopy', !driveFile.conflict);
-    $('driveSave').disabled = !!driveFile.conflict;
+    $('driveSave').disabled = !!driveFile.conflict || !!driveFile.pack?.pending || !!openingDrive;
+    $('driveCopy').disabled = !!driveFile.pack?.pending || !!openingDrive;
     setText('driveAccount', connected ? `${driveAccount?.displayName || 'Google Drive'} · .yddgraph` :
       'Graphs and their images are saved in .yddgraph.');
   }
@@ -423,9 +439,11 @@
         name.textContent = file.name.replace(/\.lgf$/i, '');
         time.textContent = file.modifiedTime ? new Date(file.modifiedTime).toLocaleString() : '';
         button.type = 'button';
+        button.disabled = openingDrive?.id === file.id;
+        if (button.disabled) openingDrive.button = button;
         if (driveFile.ref.id === file.id) button.setAttribute('aria-current', 'true');
         button.append(name, time);
-        button.addEventListener('click', () => openDriveGraph(file));
+        button.addEventListener('click', () => openDriveGraph(file, button));
         return button;
       });
       if (!entries.length) {
@@ -440,7 +458,105 @@
     }
   }
 
-  async function openDriveGraph(listItem) {
+  function cancelDriveOpen() {
+    if (!openingDrive) return;
+    openingDrive.controller.abort();
+    openingDrive.button.disabled = false;
+    openingDrive = null;
+    renderDriveAccess();
+  }
+
+  function transferLabel(label, bytes, total) {
+    const mb = (bytes / 1e6).toFixed(1);
+    return total ? `${label} · ${mb} / ${(total / 1e6).toFixed(1)} MB` : `${label} · ${mb} MB`;
+  }
+
+  async function loadDriveImages() {
+    const doc = driveFile, client = driveClient, pack = doc.pack;
+    if (!pack?.pending || !client?.active() || doc.owner !== driveAccount?.permissionId) return;
+    const previous = mediaLoads.get(doc);
+    if (previous && !previous.controller.signal.aborted) return;
+    const tabId = activeTabId, assets = graph.assets;
+    const controller = new AbortController(), { signal } = controller;
+    const job = { controller, message: 'Loading images…' };
+    mediaLoads.set(doc, job);
+    const current = () => client === driveClient && !signal.aborted && mediaLoads.get(doc) === job;
+    let loadedImages = 0, totalImages = 0;
+    const update = message => {
+      if (job.message === message) return;
+      job.message = message;
+      if (doc === driveFile && current()) setText('driveMedia', message);
+    };
+    const progress = (loaded, total) => {
+      if (!totalImages) update(transferLabel('Images', loaded, total));
+    };
+    const showCount = () => update(`Images · ${loadedImages} / ${totalImages}`);
+    renderSaveState();
+    try {
+      const source = await client.archive(pack.ref.id, { signal, progress });
+      if (!current()) return;
+      const visible = new Set();
+      if (doc === driveFile) {
+        const { clientWidth, clientHeight } = $('graphCanvas');
+        for (const node of graph.nodes) {
+          if (!node.assetId) continue;
+          const r = canvas.nodeScreenRect(node.id);
+          if (r && r.right >= 0 && r.bottom >= 0 && r.left <= clientWidth && r.top <= clientHeight) visible.add(node.assetId);
+        }
+      }
+      await bundles.streamImages(source, {
+        signal, assets, visible: id => visible.has(id),
+        onPlan(loaded, total) {
+          loadedImages = loaded;
+          totalImages = total;
+          showCount();
+        },
+        onImage(id, image) {
+          if (!current()) return;
+          Object.assign(assets[id], image);
+          loadedImages++;
+          showCount();
+          if (doc === driveFile) {
+            if (searchCorpus) searchCorpus.visual = null;
+            if (shownSearch) {
+              for (const thumb of $('outlineTree').querySelectorAll('img[data-waiting]')) {
+                if (thumb.dataset.waiting !== id) continue;
+                thumb.src = image.dataURL;
+                delete thumb.dataset.waiting;
+              }
+            }
+            canvas.draw();
+          }
+        },
+      });
+      if (!current()) return;
+      delete pack.pending;
+      if (doc === driveFile) {
+        driveInfo = 'Saved to Drive';
+        if (doc.dirty) queueDriveSave();
+        if ($('outlineSearch').value) renderOutline();
+      } else if (doc.dirty) queueOtherDriveTabs();
+    } catch (error) {
+      if (current() && doc === driveFile) status('Images paused. ' + error.message);
+    } finally {
+      controller.abort();
+      if (mediaLoads.get(doc) === job) {
+        mediaLoads.delete(doc);
+        const tab = [...tabs, ...closedTabs].find(t => t.id === tabId);
+        const target = doc === driveFile ? graph : tab?.graph;
+        if (target) target.assets = { ...target.assets };
+        if (doc === driveFile) {
+          renderSaveState();
+          renderDriveAccess();
+        }
+        scheduleSave(false);
+      }
+    }
+  }
+
+  async function openDriveGraph(listItem, button) {
+    if (openingDrive?.id === listItem.id) return;
+    cancelDriveOpen();
     const matches = tab => {
       const doc = tab.id === activeTabId ? driveFile : tab.drive;
       return doc?.ref.id === listItem.id && doc.owner === driveAccount?.permissionId && !doc.conflict;
@@ -449,6 +565,7 @@
     if (existing) {
       importToken++;
       switchTab(existing);
+      void loadDriveImages();
       $('driveDialog').close();
       return;
     }
@@ -461,31 +578,39 @@
     }
     const client = driveClient, account = driveAccount, token = ++importToken;
     if (!client?.active() || !account) return;
-    driveMessage('Opening from Google Drive…');
+    const controller = new AbortController(), { signal } = controller;
+    openingDrive = { id: listItem.id, button, controller };
+    button.disabled = true;
+    renderDriveAccess();
+    const current = () => !signal.aborted && token === importToken && client === driveClient;
+    const title = listItem.name.replace(/\.lgf$/i, '');
+    driveMessage(`Opening ${title}…`);
     try {
-      const { file } = await client.meta(listItem.id);
-      const assetId = file.appProperties?.media;
-      const [body, imageArchive] = await Promise.all([client.download(file.id), assetId ? client.download(assetId) : null]);
-      const incoming = await format.readGraph(await body.text(), file.name);
-      if (imageArchive) {
-        const images = (await bundles.readBundle(imageArchive)).assets;
-        for (const [id, asset] of Object.entries(incoming.assets)) {
-          if (images?.[id]?.dataURL) asset.dataURL = images[id].dataURL;
-        }
+      const body = await client.download(listItem.id, { signal, progress(loaded, total) {
+        if (current()) driveMessage(transferLabel('Opening ' + title, loaded, total || Number(listItem.size)));
+      } });
+      if (!current()) return;
+      const [incoming, { file }] = await Promise.all([
+        body.text().then(text => format.readGraph(text, listItem.name)), client.meta(listItem.id, signal),
+      ]);
+      if (!current()) return;
+      if (file.trashed || file.version !== listItem.version) {
+        void refreshDriveList();
+        throw new Error('This graph changed while opening. Open it again for the latest version.');
       }
-      const checked = await client.meta(file.id);
-      if (token !== importToken || client !== driveClient) return;
-      if (checked.file.version !== file.version) throw new Error('This graph changed while opening. Open it again for the latest version.');
+      const assetId = file.appProperties?.media;
       openTab(incoming, { drive: { ...freshDriveFile(), owner: account.permissionId,
         ref: { id: file.id, version: file.version }, pack: assetId ?
-          { signature: file.appProperties.assetHash, ref: { id: assetId, version: 'stored' } } : null } });
+          { pending: true, signature: file.appProperties.assetHash, ref: { id: assetId, version: 'stored' } } : null } });
       driveInfo = 'Saved to Drive';
       renderSaveState();
       scheduleSave(false);
       $('driveDialog').close();
-      status('Opened from Google Drive');
+      if (!assetId) status('Opened from Google Drive');
     } catch (error) {
-      if (token === importToken && client === driveClient) { driveMessage(error.message); renderDriveAccess(); }
+      if (current()) driveMessage(error.message);
+    } finally {
+      if (openingDrive?.controller === controller) cancelDriveOpen();
     }
   }
 
@@ -515,6 +640,7 @@
       driveMessage();
       renderDriveAccess();
       queueOtherDriveTabs();
+      void loadDriveImages();
       await loadDriveDrafts();
       if (driveFile.dirty || !driveFile.ref.version) queueDriveSave();
       else driveInfo = 'Drive connected';
@@ -538,14 +664,14 @@
     return hidden;
   }
 
-  function refresh() {
+  function refresh(viewport) {
     tree = layout.hierarchy(graph);
     searchCorpus = null;
     if (selection.kind === 'node' && !tree.nodes.has(selection.id)) selection.id = null;
     if (selection.kind === 'edge' && !graph.edges.some(edge => edge.id === selection.id)) selection.id = null;
     const hidden = wantedHidden();
     for (const id of boxedNodes) if (!tree.nodes.has(id) || hidden.has(id)) boxedNodes.delete(id);
-    canvas.setGraph(graph);
+    canvas.setGraph(graph, { viewport });
     canvas.setSelection(selection.id, selection.kind);
     canvas.setGroupSelection(boxedNodes);
     if (canvas.setHidden) canvas.setHidden(hidden);
@@ -609,16 +735,22 @@
     }
     select(id, 'node', !animate);
     if (animate) canvas.navigate(id, from, { startAtNode: startAtRoot });
-    scheduleSave();
+    scheduleSave(false);
   }
 
   function toggleBranch(id) {
     if (outlineFolded.has(id)) outlineFolded.delete(id);
     else if (collapsed.has(id)) collapsed.delete(id);
     else collapsed.add(id);
-    if (wantedHidden().has(selection.id)) selection = { id, kind: 'node' };
-    refresh();
-    scheduleSave();
+    const hidden = wantedHidden();
+    if (hidden.has(selection.id)) selection = { id, kind: 'node' };
+    for (const key of boxedNodes) if (hidden.has(key)) boxedNodes.delete(key);
+    canvas.setHidden(hidden);
+    canvas.setSelection(selection.id, selection.kind);
+    canvas.setGroupSelection(boxedNodes);
+    renderOutline();
+    renderProperties();
+    scheduleSave(false);
   }
 
   function nodeName(node) {
@@ -866,14 +998,16 @@
       const detail = result.image && !result.hit && !result.preview
         ? { path: entry.context }
         : corpus.index.display(result);
-      const imageURL = result.image?.url || (entry.kind === 'image' ? imageData(tree.nodes.get(result.id)?.assetId) : '');
+      const assetId = entry.kind === 'image' ? tree.nodes.get(result.id)?.assetId : null;
+      const imageURL = result.image?.url || imageData(assetId);
+      const withImage = imageURL || (assetId != null && driveFile.pack?.pending);
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'search-result outline-label';
       button.dataset.nodeId = result.id;
       button.title = detail.path ? `${detail.path} › ${entry.label}` : entry.label;
-      const copy = imageURL ? document.createElement('span') : button;
-      if (imageURL) {
+      const copy = withImage ? document.createElement('span') : button;
+      if (withImage) {
         button.classList.add('has-image');
         copy.className = 'search-result-copy';
         const thumbnail = document.createElement('img');
@@ -881,7 +1015,8 @@
         thumbnail.alt = '';
         thumbnail.loading = 'lazy';
         thumbnail.decoding = 'async';
-        thumbnail.src = imageURL;
+        if (imageURL) thumbnail.src = imageURL;
+        else thumbnail.dataset.waiting = assetId;
         button.append(thumbnail, copy);
       }
       copy.append(labelFragment(entry.label, 'search-result-label', detail.labelHit));
@@ -1654,6 +1789,7 @@
   function activateTab(tab, focus = false) {
     activeTabId = tab.id;
     installGraph(tab.graph, tab);
+    void loadDriveImages();
     scheduleSave(false);
     if (driveClient?.active() && driveFile.dirty && !driveFile.conflict) queueDriveSave();
     if (focus) $('graph-tab-' + tab.id)?.focus({ preventScroll: true });
@@ -1689,6 +1825,7 @@
     if (index < 0) return;
     const wasActive = tab.id === activeTabId;
     if (wasActive) finishTab();
+    mediaLoads.get(tab.drive)?.controller.abort();
     if (tab.graph.nodes.length || tab.graph.edges.length || Object.keys(tab.graph.assets || {}).length ||
       tab.graph.title !== 'Untitled graph' || tab.drive?.ref.id) closedTabs.push(tab);
     tabs.splice(index, 1);
@@ -1781,8 +1918,9 @@
     selection = savedState?.selection ? { ...savedState.selection } : { id: tree.roots[0] || null, kind: 'node' };
     boxedNodes = new Set(savedState?.boxed || []);
     $('outlineSearch').value = savedState?.query || '';
-    canvas.setGraph(graph, { viewport: graph.viewport || { x: 0, y: 0, zoom: 1 } });
-    refresh();
+    refresh(graph.viewport || { x: 0, y: 0, zoom: 1 });
+    canvas.prepareRoutes();
+    renderSaveState();
     if (!graph.viewport && graph.nodes.length) canvas.fit();
     setTool('select');
   }
@@ -1825,6 +1963,7 @@
 
   async function attachFiles(files) {
     if (!files.length) return;
+    if (driveFile.pack?.pending) { status('Wait for the Drive images before attaching a folder.'); return; }
     const original = graph;
     const count = assets => Object.values(assets).filter(asset => asset.dataURL).length;
     try {
@@ -1882,8 +2021,15 @@
   }
 
   async function exportGraph() {
+    if (driveFile.pack?.pending) { status('Finish loading the Drive images before exporting.'); return; }
     finishInlineEdit();
     finishEditing();
+    if (canvas.routeReady) {
+      const target = graph;
+      status('Checking connections before export…');
+      await canvas.routeReady;
+      if (graph !== target || driveFile.pack?.pending) return;
+    }
     const name = graph.title.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/[. ]+$/, '') || 'graph';
     if (preDrag) { status('Release the pointer before exporting.'); return; }
     canvas.ensureGeometry();
@@ -2026,11 +2172,19 @@
 
   listen('exportButton', 'click', exportGraph);
   listen('driveButton', 'click', openDriveDialog);
+  listen('driveDialog', 'close', () => { if (!$('driveDialog').open) cancelDriveOpen(); });
+  listen('driveMedia', 'click', () => {
+    if (driveClient?.active() && driveFile.owner === driveAccount?.permissionId) void loadDriveImages();
+    else openDriveDialog();
+  });
   listen('driveClose', 'click', () => $('driveDialog').close());
   listen('driveConnect', 'click', connectDrive);
   listen('driveDisconnect', 'click', () => {
+    cancelDriveOpen();
+    for (const task of mediaLoads.values()) task.controller.abort();
     driveClient?.disconnect();
     driveClient = driveAccount = null;
+    $('driveList').replaceChildren();
     driveInfo = driveFile.owner ? 'Drive disconnected' : '';
     renderSaveState();
     renderDriveAccess();
@@ -2200,7 +2354,7 @@
       if (boxedNodes.size) selectBox([]);
       return;
     }
-    if ($('helpDialog')?.open || $('generateDialog')?.open) return;
+    if ($('helpDialog')?.open || $('generateDialog')?.open || $('driveDialog')?.open) return;
     const key = event.key.toLowerCase();
     const command = event.ctrlKey || event.metaKey;
     if (command && key === 's') { event.preventDefault(); exportGraph(); return; }

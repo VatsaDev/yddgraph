@@ -205,11 +205,11 @@
   async function attachmentData(value, reference, declaredMime) {
     const direct = imageUrl(typeof value === 'string' ? value : value?.dataURL);
     if (direct) return { dataURL: direct, mimeType: direct.slice(5).split(/[;,]/, 1)[0] };
-    if (typeof value?.arrayBuffer !== 'function') return {};
+    if (!(value instanceof Uint8Array) && typeof value?.arrayBuffer !== 'function') return {};
     const mimeType = [value.type, declaredMime, IMAGE_TYPES[normalizePath(value.name || reference).split('.').pop()]]
       .find((type) => typeof type === 'string' && /^image\/[a-z0-9.+-]+$/i.test(type));
     if (!mimeType) return {};
-    const bytes = new Uint8Array(await value.arrayBuffer());
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(await value.arrayBuffer());
     if (typeof bytes.toBase64 === 'function') return { dataURL: `data:${mimeType};base64,${bytes.toBase64()}`, mimeType };
     const chunks = [];
     for (let index = 0; index < bytes.length; index += 16384) {
@@ -777,5 +777,5 @@
     throw new Error('Choose an LGF, Excalidraw, Obsidian Markdown, or DOT file.');
   }
 
-  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, readOutline, planOriginalAttachments, absolutePath });
+  root.LGFFormats = Object.freeze({ readGraph, normalizeGraph, serializeGraph, mergeMarkdownNotes, hydrateAssets, attachmentData, readOutline, planOriginalAttachments, absolutePath });
 }(typeof window === 'undefined' ? globalThis : window));

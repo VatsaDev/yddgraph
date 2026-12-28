@@ -331,6 +331,11 @@ input[type="color"]::-webkit-color-swatch, input[type="color"]::-moz-color-swatc
 .status-message { min-width: 0; text-align: center; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; color: var(--label); }
 .status-right .tool { height: 23px; width: 23px; color: inherit; }
 .status-right .icon { width: 15px; height: 15px; }
+#driveMedia { color: inherit; background: none; font: inherit; padding: 0; border: 0; font-variant-numeric: tabular-nums; text-decoration: underline; }
+#driveMedia:disabled { opacity: 1; text-decoration: none; cursor: progress; }
+@media (max-width: 410px) {
+  .status-bar:has(#driveMedia:not([hidden])) #edgeCount { display: none; }
+}
 
 .dialog { width: min(450px, calc(100vw - 26px)); max-height: calc(100dvh - 26px); border-radius: 8px; border: 1px solid var(--line); color: var(--text); background: var(--paper); padding: 17px; box-shadow: 0 10px 30px #1717172b; }
 .dialog::backdrop { background: #1d1d1d37; }
