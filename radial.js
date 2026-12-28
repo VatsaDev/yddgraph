@@ -2,6 +2,7 @@
   'use strict';
 
   const turn = Math.PI * 2;
+  const degree = Math.PI / 180;
   const angleGap = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
   const center = n => ({ x: n.x + n.w / 2, y: n.y + n.h / 2 });
   const angle = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
@@ -19,9 +20,19 @@
     return { x: node.x - 10 + p.x * (node.w + 20), y: node.y - 10 + p.y * (node.h + 20) };
   }
 
-  function position(origin, node, radius, theta) {
+  function fanAnchor(node, x, y) {
+    function inset(length, slope) {
+      const corner = (10 + Math.min(8, length * .22) - 10 * Math.abs(slope)) / (length + 20);
+      return .5 - Math.max(-1, Math.min(1, slope * 6)) * (.5 - corner);
+    }
+    return Math.abs(x) >= Math.abs(y)
+      ? { x: x < 0 ? 1 : 0, y: inset(node.h, y / Math.abs(x)), fan: true }
+      : { x: inset(node.w, x / Math.abs(y)), y: y < 0 ? 1 : 0, fan: true };
+  }
+
+  function position(origin, node, radius, theta, fan = false) {
     const x = Math.cos(theta), y = Math.sin(theta);
-    const spoke = Math.abs(y) > .72 ?
+    const spoke = fan ? fanAnchor(node, x, y) : Math.abs(y) > .72 ?
       { x: .5 - .38 * Math.max(-1, Math.min(1, x * 4)), y: y < 0 ? 1 : 0 } :
       { x: x < 0 ? 1 : 0, y: .5 };
     const end = { x: origin.x + x * radius, y: origin.y + y * radius };
@@ -40,7 +51,63 @@
     });
   }
 
-  function ring(hub, leaves, neighbors, boxes, lines, gap, level, radiusHint) {
+  function fanDirection(hub, parent, root, incoming) {
+    if (!parent) return 0;
+    const origin = center(hub);
+    let axis = angle(center(parent), tip(hub) || origin);
+    const end = incoming?.at(-1);
+    if (end && (incoming.length > 1 || end.length > 2)) {
+      for (let i = end.length - 2; i >= 0; i--) {
+        if (Math.hypot(end[i].x - end.at(-1).x, end[i].y - end.at(-1).y) < .01) continue;
+        axis = angle(end[i], end.at(-1));
+        break;
+      }
+    }
+    if (!root || root === parent) return axis;
+    const outward = angle(center(root), origin) - axis;
+    return axis + Math.sin(outward) * 4 * degree;
+  }
+
+  function fanPositions(origin, leaves, radii, bearings, fits, axis) {
+    const dx = Math.cos(axis), dy = Math.sin(axis);
+    const direction = Math.sign(Math.abs(dx) > Math.abs(dy) ? dx : -dy);
+    const n = leaves.length;
+    if (n === 1) {
+      const slots = Array.from({ length: 33 }, (_, i) => {
+        const theta = axis + (i - 16) * 5 * degree;
+        let clearance = Math.PI / 2;
+        for (const bearing of bearings) clearance = Math.min(clearance, angleGap(theta, bearing));
+        return { theta, score: clearance - .08 * Math.abs(theta - axis) };
+      }).sort((a, b) => b.score - a.score);
+      for (const radius of radii) for (const { theta } of slots) {
+        const item = position(origin, leaves[0], radius, theta, true);
+        if (fits(item, [])) return [item];
+      }
+      return [];
+    }
+    for (const arc of [160, 144, 128, 112]) {
+      let best, cost = Infinity;
+      for (const radius of radii) for (const offset of [0, 6, -6]) {
+        const score = radius * (offset ? 1.22 : 1);
+        if (score >= cost) continue;
+        const chosen = [];
+        for (const node of leaves) {
+          const theta = axis + (offset + direction * arc * (chosen.length / (n - 1) - .5)) * degree;
+          const item = position(origin, node, radius, theta, true);
+          if (!fits(item, chosen)) break;
+          chosen.push(item);
+        }
+        if (chosen.length === n) {
+          best = chosen;
+          cost = score;
+        }
+      }
+      if (best) return best;
+    }
+    return [];
+  }
+
+  function ring(hub, leaves, neighbors, boxes, lines, gap, level, radiusHint, axis) {
     const origin = center(hub), n = leaves.length;
     const bearings = neighbors.map(p => angle(origin, p));
     const initial = Math.max(hub.w, hub.h) / 2 + level;
@@ -72,6 +139,7 @@
       return true;
     }
 
+    if (axis != null) return fanPositions(origin, leaves, radii, bearings, fits, axis);
     if (bearings.length <= 1) {
       for (const radius of radii.slice(0, 7)) {
         for (const offset of bearings.length ? [0] : [0, .5, .25, -.25]) {
@@ -118,8 +186,10 @@
     return [];
   }
 
-  function arrange(graph, { fresh, scope, routes = [], single = false } = {}) {
-    const { nodes, children } = window.LGFLayout.hierarchy(graph);
+  function arrange(graph, { fresh, scope, routes = [], single = false, fansOnly = false } = {}) {
+    const { nodes, children, parent, order } = window.LGFLayout.hierarchy(graph);
+    const roots = new Map();
+    for (const id of order) roots.set(id, roots.get(parent.get(id)) ?? id);
     const incident = new Map();
     for (const edge of graph.edges) {
       for (const id of [edge.from, edge.to]) {
@@ -129,12 +199,22 @@
     }
     const gap = Math.max(12, graph.settings?.nodeGap ?? 32);
     const level = Math.max(gap, graph.settings?.levelGap ?? 68);
+    const em = graph.settings?.baseFontSize || 18;
     const result = new Map();
     const wires = new Map(routes.map(route => [route.id, route.pieces]));
     for (const [id, ids] of children) {
       if (scope && !scope.has(id) || fresh && !ids.some(i => fresh.has(i))) continue;
       const hub = nodes.get(id), origin = center(hub);
       if (hub.style?.angle || hub.frameId || hub.kind === 'frame') continue;
+      const upstream = nodes.get(parent.get(id));
+      const compact = ids.length >= 2 && ids.length <= (upstream ? 6 : 5) && ids.every(i => {
+        const n = nodes.get(i);
+        return ['text', 'node', 'branch'].includes(n.kind) && !n.continuationOf &&
+          (n.spoke?.fan || n.w <= 20 * em && n.h <= 3.5 * em);
+      });
+      if (fansOnly && !compact) continue;
+      const incoming = upstream && incident.get(id).find(e => e.kind === 'tree' && e.from === upstream.id && e.to === id);
+      const axis = compact ? fanDirection(hub, upstream, nodes.get(roots.get(id)), wires.get(incoming?.id)) : null;
       const images = ids.filter(i => nodes.get(i).kind === 'image').length;
       const leaves = ids.map(i => nodes.get(i)).filter(node => {
         const links = incident.get(node.id);
@@ -145,13 +225,15 @@
       });
       const existing = leaves.filter(n => !fresh?.has(n.id));
       const spread = !existing.some(n => n.spoke) && crowded(origin, existing);
-      if (!fresh && !spread) continue;
+      const formatFan = !fresh && compact && existing.length >= 2 &&
+        (scope || spread || existing.some(n => n.spoke && !n.spoke.fan) || existing.length === ids.length);
+      if (!fresh && !spread && !formatFan) continue;
       const additions = leaves.filter(n => fresh?.has(n.id));
       if (fresh && !additions.length) continue;
       const managed = existing.filter(n => n.spoke);
       const group = single || graph.settings?.autoSpace === false && fresh ? additions :
-        [...(spread ? existing : managed), ...additions];
-      function place(batch, radiusHint) {
+        leaves.filter(n => spread || formatFan || n.spoke || fresh?.has(n.id));
+      function place(batch, radiusHint, direction = axis) {
         if (!batch.length) return [];
         const moving = new Set(batch.map(n => n.id));
         const neighbors = [];
@@ -171,7 +253,7 @@
           const pieces = wires.get(edge.id) || [[center(a), tip(b) || center(b)]];
           if (a === hub || b === hub) {
             neighbors.push(a === hub ? tip(b) || center(b) : center(a));
-            if (!fresh || !wires.has(edge.id)) continue;
+            if (!wires.has(edge.id) || !fresh && !compact) continue;
           }
           for (const piece of pieces) {
             if (piece.every(p => p.x < bounds.left) || piece.every(p => p.x > bounds.right) ||
@@ -179,9 +261,9 @@
             lines.push(piece);
           }
         }
-        const at = n => ring(n, batch, neighbors, boxes, lines, gap, level, radiusHint);
+        const at = n => ring(n, batch, neighbors, boxes, lines, gap, level, radiusHint, direction);
         const placed = at(hub);
-        if (placed.length || fresh || batch.length < 4 || hub.handPlaced || (hub.locked ?? hub.source?.locked) ||
+        if (placed.length || compact || fresh || batch.length < 4 || hub.handPlaced || (hub.locked ?? hub.source?.locked) ||
             incident.get(id).some(e => e.kind !== 'tree' || window.LGFRoutes.manualPath(e))) return placed;
         const dx = batch.reduce((s, n) => s + center(n).x - origin.x, 0) / batch.length;
         const dy = batch.reduce((s, n) => s + center(n).y - origin.y, 0) / batch.length;
@@ -211,7 +293,6 @@
         if (radii.length) {
           const radius = radii[radii.length >> 1], node = additions[0];
           if (!single && !node.spoke && node.kind !== 'image') {
-            const em = graph.settings?.baseFontSize || 18;
             const draft = { ...node, w: Math.max(node.w, em * 13), h: Math.max(node.h, Math.ceil(em * 2.64) + 4) };
             chosen = place([draft], radius);
             if (chosen.length) {
@@ -225,7 +306,10 @@
       }
       if (!chosen.length) chosen = place(group);
       if (!chosen.length && additions.length < group.length) chosen = place(additions);
+      if (!chosen.length && compact && additions.length) chosen = place(additions, undefined, null);
       for (const { node, pos, end } of chosen) {
+        if (node.spoke?.fan && pos.spoke.fan && Math.abs(node.x - pos.x) < .01 && Math.abs(node.y - pos.y) < .01 &&
+            Math.abs(node.spoke.x - pos.spoke.x) < 1e-6 && Math.abs(node.spoke.y - pos.spoke.y) < 1e-6) continue;
         result.set(node.id, pos);
         nodes.set(node.id, { ...node, ...pos });
         wires.set(incident.get(node.id)[0].id, [[origin, end]]);
@@ -246,10 +330,22 @@
     window.LGFCanvas.moveNodes(graph, deltas, { carryLooseEnds: true });
   }
 
-  function resize(node, box) {
-    const anchor = tip(node) ? node.spoke : null;
-    node.x += (node.w - box.w) * (anchor?.x ?? .5);
-    node.y += (node.h - box.h) * (anchor?.y ?? .5);
+  function resize(node, box, previous = node) {
+    const end = tip(previous), anchor = end && previous.spoke;
+    if (anchor?.fan) {
+      const keepInset = (p, before, after) => {
+        if (Math.abs(p - .5) < 1e-6) return .5;
+        const inset = Math.min(.5, Math.min(p, 1 - p) * (before + 20) / (after + 20));
+        return p < .5 ? inset : 1 - inset;
+      };
+      const x = keepInset(anchor.x, previous.w, box.w), y = keepInset(anchor.y, previous.h, box.h);
+      node.spoke = { x, y, fan: true };
+      node.x = end.x + 10 - x * (box.w + 20);
+      node.y = end.y + 10 - y * (box.h + 20);
+    } else {
+      node.x = previous.x + (previous.w - box.w) * (anchor?.x ?? .5);
+      node.y = previous.y + (previous.h - box.h) * (anchor?.y ?? .5);
+    }
     Object.assign(node, box);
   }
 
@@ -264,9 +360,9 @@
       close(rect, route.bounds, 14) && route.pieces.some(piece => window.LGFPaths.intersectsBox(piece, rect, 14)));
     const gap = Math.max(12, graph.settings.nodeGap ?? 32);
     if (!blocked && !graph.nodes.some(n => n !== node && close(rect, box(n), gap))) return;
-    const options = { fresh: new Set([node.id]), routes, single: true };
+    const options = { fresh: new Set([node.id]), routes, single: !node.spoke?.fan };
     let positions = arrange(graph, options);
-    if (!positions.size) positions = arrange(graph, { ...options, single: false });
+    if (!positions.size) positions = arrange(graph, { ...options, single: !options.single });
     if (positions.size) return apply(graph, positions);
     return () => {
       const rest = { ...graph, nodes: graph.nodes.filter(n => n !== node), edges: graph.edges.filter(e => e !== edge) };

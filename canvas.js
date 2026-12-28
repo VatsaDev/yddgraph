@@ -480,7 +480,7 @@
       const { nodes, edges } = this.graph;
       const entries = nodes.map(node => ({ node, bounds: nodeBounds(node) }));
       try {
-        const worker = this.routeWorker = new Worker("./route-worker.js?v=1");
+        const worker = this.routeWorker = new Worker("./route-worker.js?v=2");
         this.routeReady = new Promise(resolve => { this.finishRoutes = resolve; });
         this.previewRoutes = window.LGFRoutes.previewGraph(edges, entries);
         worker.onmessage = ({ data }) => {

@@ -1543,19 +1543,17 @@
     const source = new Map(input.nodes.map(node => [node.id, node]));
     for (const node of projected.nodes) {
       if (!prepared.sizes.has(node.id) || !source.has(node.id)) continue;
-      const old = source.get(node.id);
-      const anchor = radial.tip(old) ? old.spoke : null;
-      node.x += (old.w - node.w) * (anchor?.x ?? .5);
-      node.y += (old.h - node.h) * (anchor?.y ?? .5);
+      radial.resize(node, prepared.sizes.get(node.id), source.get(node.id));
     }
     const tighten = !scope && projected.extras?.source === 'excalidraw' && !(projected.extras.drawingLayout >= 2);
     const tree = tighten ? rootedLayout.spacingTree(projected) : projected;
     const settled = layout.formatNodes(tree, prepared.scope);
-    if (scope || !(projected.extras?.drawingLayout >= 3)) {
+    if (scope || !(projected.extras?.drawingLayout >= 4)) {
       const deltas = tighten ? layout.tightenBranches(tree, settled) : settled;
       const trial = shiftedGraph(tree, deltas);
       const plan = window.LGFCanvas.plan(trial);
-      const placements = radial.arrange(trial, { scope: prepared.scope, routes: plan.routes });
+      const placements = radial.arrange(trial, { scope: prepared.scope, routes: plan.routes,
+        fansOnly: !scope && projected.extras?.drawingLayout >= 3 });
       if (placements.size) {
         radial.apply(trial, placements);
         if (window.LGFCanvas.plan(trial, undefined, plan.hints).conflicts.length) placements.clear();
@@ -1570,7 +1568,7 @@
           });
         }
         if (!scope && projected.extras?.source === 'excalidraw') {
-          projected.extras = { ...projected.extras, drawingLayout: 3 };
+          projected.extras = { ...projected.extras, drawingLayout: 4 };
         }
         return { ...prepared, deltas };
       }
@@ -1588,7 +1586,8 @@
       if (scale !== 1) requested = shiftedGraph(requested, layout.scaleSpacing(original, scale));
     }
     const prepared = prepareLayout(requested, scope);
-    const refit = !scope && (original !== graph || prepared.graph.extras !== graph.extras);
+    const refit = !scope && (original !== graph ||
+      (prepared.graph.extras !== graph.extras && !(graph.extras?.drawingLayout >= 3)));
     const { deltas, sizes, updates, additions } = prepared;
     const changedSettings = settings && Object.keys(settings).some(key => graph.settings[key] !== settings[key]);
     if (original === graph && !deltas.size && !sizes.size && !updates.size && !additions.length && !changedSettings) {

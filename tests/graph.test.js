@@ -282,6 +282,111 @@ test('A crowded rename keeps its position until the alternate placement is neede
   assert.equal(check(graph)[0].points.length, 2);
 });
 
+const radians = deg => deg * Math.PI / 180;
+const polar = (point, axis) => {
+  const turn = Math.atan2(point.y, point.x) - axis;
+  return Math.atan2(Math.sin(turn), Math.cos(turn));
+};
+
+function checkFan(graph, axis, count) {
+  const routes = check(graph).filter(r => r.edge.from === 'hub');
+  assert.equal(routes.length, count);
+  const tips = routes.map(route => {
+    assert.equal(route.points.length, 2);
+    const end = route.points[1], anchor = LGFRadial.tip(route.to);
+    assert.ok(route.to.spoke.fan && Math.hypot(end.x - anchor.x, end.y - anchor.y) < .001);
+    return end;
+  });
+  const radii = tips.map(p => Math.hypot(p.x, p.y));
+  assert.ok(Math.max(...radii) - Math.min(...radii) < .001);
+  const angles = tips.map(p => polar(p, axis));
+  assert.ok(angles.every(a => Math.abs(a) < Math.PI / 2));
+  const pitch = angles[1] - angles[0];
+  assert.ok(Math.abs(Math.abs(pitch) * (count - 1) - radians(160)) < .001);
+  for (let i = 1; i < count; i++) assert.ok(Math.abs(angles[i] - angles[i - 1] - pitch) < .001);
+  return tips;
+}
+
+test('Two to six short siblings form a stable outward 160 degree fan in every quadrant', () => {
+  for (const degrees of [0, 35, 90, 134, 180, 225, 270, 330]) {
+    const axis = radians(degrees);
+    const graph = { nodes: [box('root', -65 - 600 * Math.cos(axis), -15 - 600 * Math.sin(axis)),
+      box('hub', -65, -15)], edges: [edge('root', 'hub')], settings: { autoSpace: true } };
+    const fixed = structuredClone(graph.nodes);
+    for (let i = 1; i <= 6; i++) {
+      const routes = check(graph);
+      const node = box('leaf' + i, 0, 0, i % 2 ? 82 : 115, 28);
+      graph.nodes.push(node);
+      graph.edges.push(edge('hub', node.id));
+      LGFRadial.apply(graph, LGFRadial.arrange(graph, { fresh: new Set([node.id]), routes }));
+      if (i === 1) continue;
+      checkFan(graph, axis, i);
+      assert.equal(LGFRadial.arrange(graph, { routes: check(graph) }).size, 0);
+      assert.equal(LGFLayout.repairSpacing(graph, [node.id]).size, 0);
+      assert.deepEqual(graph.nodes.slice(0, 2), fixed);
+    }
+  }
+});
+
+test('A bent incoming arrow orients the fan by its final approach, with oblique tips near facing corners', () => {
+  const graph = { nodes: [box('root', -650, -15), box('hub', -65, -15)],
+    edges: [edge('root', 'hub', { waypoints: [{ x: 0, y: -270 }] })] };
+  const routes = check(graph), fresh = new Set();
+  for (let i = 0; i < 4; i++) {
+    const id = 'item' + i;
+    graph.nodes.push(box(id, 0, 0, 112, 28));
+    graph.edges.push(edge('hub', id));
+    fresh.add(id);
+  }
+  LGFRadial.apply(graph, LGFRadial.arrange(graph, { fresh, routes }));
+  const tips = checkFan(graph, Math.PI / 2, 4);
+  tips.forEach((tip, i) => {
+    const child = graph.nodes[i + 2];
+    assert.ok(Math.hypot(tip.x - (tip.x < 0 ? child.x + child.w : child.x), tip.y - child.y) < 15);
+  });
+  assert.deepEqual(check(graph)[0].points, routes[0].points);
+});
+
+test('Resizing a fan label holds its corner and a crowded rename keeps the same sibling order', () => {
+  const graph = { nodes: [box('parent', -590, -15), box('hub', -48, -18, 96, 36)],
+    edges: [edge('parent', 'hub')], settings: { autoSpace: true } };
+  const leaves = [95, 84, 93, 96, 50, 85].map((w, i) => box('n' + i, 0, 0, w, 28));
+  graph.nodes.push(...leaves);
+  graph.edges.push(...leaves.map(n => edge('hub', n.id)));
+  LGFRadial.apply(graph, LGFRadial.arrange(graph, { fresh: new Set(leaves.map(n => n.id)) }));
+  const routes = check(graph);
+  const last = leaves.at(-1), tip = LGFRadial.tip(last), left = last.x;
+  LGFRadial.resize(last, { w: 250, h: 36 });
+  assert.ok(Math.hypot(tip.x - LGFRadial.tip(last).x, tip.y - LGFRadial.tip(last).y) < .001);
+  assert.ok(Math.abs(last.x - left) < .001);
+  LGFRadial.refit(graph, last, routes);
+  const tips = checkFan(graph, 0, 6);
+  assert.ok(tips[0].y < tips.at(-1).y);
+  const restored = LGFFormats.normalizeGraph(JSON.parse(LGFFormats.serializeGraph(graph)));
+  assert.deepEqual(checkFan(restored, 0, 6), tips);
+});
+
+test('A fan-only format leaves larger groups, pictures, paragraphs and hand-placed siblings untouched', () => {
+  const nodes = [box('hub', -65, -15), box('parent', -600, -15)];
+  const graph = { nodes, edges: [edge('parent', 'hub')] };
+  const add = (i, props = {}) => {
+    const id = 'kid' + i;
+    nodes.push({ ...box(id, 640, 110 * i, 110, 30), ...props });
+    graph.edges.push(edge('hub', id));
+  };
+  for (let i = 0; i < 4; i++) add(i);
+  const format = () => LGFRadial.arrange(graph, { fansOnly: true });
+  assert.equal(format().size, 4);
+  nodes.at(-1).kind = 'image';
+  assert.equal(format().size, 0);
+  Object.assign(nodes.at(-1), { kind: 'text', h: 180 });
+  assert.equal(format().size, 0);
+  Object.assign(nodes.at(-1), { h: 30, handPlaced: true });
+  assert.equal(format().has('kid3'), false);
+  for (let i = 4; i < 7; i++) add(i);
+  assert.equal(format().size, 0);
+});
+
 test('Font spacing keeps the root and pinned items fixed and restores relative positions', () => {
   const graph = { nodes: [box('root', 10, 20), box('n', 250, 20, 160, 42), { ...box('pin', 740, 260), locked: true }],
     edges: [edge('root','n')] };
